@@ -1,0 +1,115 @@
+# cairn
+
+Lightweight SQLite code-graph and symbol index for AI coding agents (**CLI + MCP**).
+
+Instead of burning thousands of tokens reading entire 1,000+ line source files just to locate a function or trace callers, `cairn` indexes a repository into a single local SQLite file (`.cairn/index.db`) using **tree-sitter + FTS5 + a call/include graph**, and serves compact, token-efficient answers to agents and developers.
+
+- **Single fast Rust binary** — no daemons, no LSP servers, no Python/Node runtime required.
+- **Incremental auto-refresh** — checks `(mtime, size)` in a few milliseconds before each query so the index never goes stale.
+- **Cross-file Rust ↔ WGSL linking** — resolves `include_str!`, `include_bytes!`, `include!` (including nested calls inside `concat!(...)`) and links WGSL calls across concatenated shader modules.
+- **Dual interface** — compact plain-text CLI and stdio JSON-RPC 2.0 **MCP server** sharing the same query engine.
+
+## Status (Beta v1)
+
+Supported languages:
+- **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting), `use` imports, and `include_*!` links.
+- **WGSL** (`.wgsl`) — shader stages (`@vertex`, `@fragment`, `@compute`), functions, structs, `@group/@binding` uniforms/textures, consts, aliases, user function calls (with intrinsic filtering), and uniform/binding reads.
+
+Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
+- Python, C/C++, JavaScript/TypeScript, HTML/CSS, Assembly.
+
+## Install
+
+```bash
+cargo build --release
+cp target/release/cairn ~/.local/bin/cairn
+```
+
+> Make sure `.cairn/` is ignored in your target repo (either in `.gitignore` or locally in `.git/info/exclude`).
+
+## CLI Quickstart
+
+```bash
+# Initial scan (creates <repo>/.cairn/index.db)
+cairn --repo /path/to/repo scan
+
+# Repo overview: languages, top directories, entry points
+cairn --repo /path/to/repo map
+
+# List symbols in a file with IDs and exact line ranges
+cairn --repo /path/to/repo outline vol.wgsl
+
+# Fast FTS5 search (supports --lang and --kind filters)
+cairn --repo /path/to/repo find painted_incidence
+cairn --repo /path/to/repo find wet_surface --lang wgsl --kind fn
+
+# Read ONLY a symbol's exact source lines from disk
+cairn --repo /path/to/repo show peint.wgsl:painted_incidence
+
+# Trace incoming callers (and Rust include_str! links for WGSL files)
+cairn --repo /path/to/repo callers mineral_air
+
+# Trace outgoing calls/references
+cairn --repo /path/to/repo callees cliff
+
+# Transitive blast radius grouped by file
+cairn --repo /path/to/repo impact painted_incidence
+```
+
+All query commands automatically refresh changed files before running (pass `--no-refresh` to skip).
+
+### Global flags
+- `--repo <PATH>` — repository root (default: `.`)
+- `--db <PATH>` — custom SQLite path (default: `<repo>/.cairn/index.db`)
+- `--no-refresh` — skip incremental refresh before queries
+
+## MCP Server Setup
+
+Run `cairn` as a stdio MCP server exposing 7 tools (`cairn_map`, `cairn_outline`, `cairn_find`, `cairn_show`, `cairn_callers`, `cairn_callees`, `cairn_impact`):
+
+```json
+{
+  "mcpServers": {
+    "cairn": {
+      "command": "cairn",
+      "args": ["--repo", "/path/to/your/repo", "mcp"]
+    }
+  }
+}
+```
+
+## Prompt Snippet for AI Agents (`AGENTS.md` / `CLAUDE.md`)
+
+```text
+Code navigation: `cairn` is installed globally with an auto-refreshing SQLite index in `.cairn/index.db`.
+Before reading large `.rs` or `.wgsl` files, locate symbols and dependencies with:
+- `cairn find <query>` / `cairn outline <file>`
+- `cairn show <file:symbol>` (reads only the symbol's exact lines)
+- `cairn callers <symbol>` / `cairn callees <symbol>` / `cairn impact <symbol>`
+```
+
+## Adding a New Language
+
+1. Add a variant to `Language` in `src/model.rs` (`as_str`, `from_extension`, `from_str_loose`).
+2. Create `src/extract/<lang>.rs` implementing `LanguageExtractor`:
+   ```rust
+   pub trait LanguageExtractor {
+       fn language(&self) -> Language;
+       fn extract(&self, source: &str) -> anyhow::Result<ExtractedFile>;
+   }
+   ```
+3. Register the module and match arm in `src/extract/mod.rs`.
+
+## Architecture
+
+- `src/model.rs` — normalized symbol, edge, and report types.
+- `src/extract/` — pluggable tree-sitter extractors (`rust.rs`, `wgsl.rs`).
+- `src/db.rs` — SQLite schema (`meta`, `files`, `symbols`, `edges`, `symbols_fts` FTS5) + cross-file edge resolver.
+- `src/scanner.rs` — `.gitignore`-aware incremental scanner (`ignore` crate).
+- `src/query.rs` — target resolver and compact plain-text formatters.
+- `src/mcp.rs` — newline-delimited JSON-RPC 2.0 MCP server over stdio.
+- `src/main.rs` — `clap` CLI entrypoint.
+
+## License
+
+MIT
