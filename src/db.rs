@@ -219,29 +219,26 @@ impl Database {
             }
         }
         if has_files && matches!(current_version.as_deref(), Some("2") | Some("3") | Some("4")) {
-            let has_cpp: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM files WHERE language = 'cpp')",
-                [],
-                |r| r.get(0),
-            )?;
-            if !has_cpp {
-                if current_version.as_deref() == Some("2") {
-                    tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);")?;
-                }
-                tx.execute_batch(
-                    "ALTER TABLE symbols ADD COLUMN is_declaration INTEGER NOT NULL DEFAULT 0;",
-                )?;
-                if matches!(current_version.as_deref(), Some("2") | Some("3")) {
-                    resolve_edges_in_tx(&tx)?;
-                }
-                tx.execute(
-                    "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![SCHEMA_VERSION],
-                )?;
-                tx.commit()?;
-                return Ok(());
+            if current_version.as_deref() == Some("2") {
+                tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);")?;
             }
+            tx.execute_batch(
+                "ALTER TABLE symbols ADD COLUMN is_declaration INTEGER NOT NULL DEFAULT 0;",
+            )?;
+            // Force Rust and C++ files to re-extract on the next refresh so trait signatures
+            // and header prototypes receive accurate `is_declaration = 1` flags.
+            tx.execute(
+                "UPDATE files SET mtime_ns = -1 WHERE language IN ('rust', 'cpp')",
+                [],
+            )?;
+            resolve_edges_in_tx(&tx)?;
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SCHEMA_VERSION],
+            )?;
+            tx.commit()?;
+            return Ok(());
         }
 
         if has_files {
@@ -2798,5 +2795,82 @@ mod tests {
                 .confidence,
             Confidence::Unresolved
         );
+    }
+
+    #[test]
+    fn migrating_v4_to_v5_marks_rust_and_cpp_for_reindex() {
+        let dir = std::env::temp_dir().join(format!("cairn-mig-v4-v5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("v4.db");
+
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '4');
+                 CREATE TABLE files (
+                     id INTEGER PRIMARY KEY,
+                     path TEXT UNIQUE NOT NULL,
+                     language TEXT NOT NULL,
+                     mtime_ns INTEGER NOT NULL,
+                     size_bytes INTEGER NOT NULL,
+                     line_count INTEGER NOT NULL
+                 );
+                 CREATE TABLE symbols (
+                     id INTEGER PRIMARY KEY,
+                     file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                     parent_id INTEGER,
+                     kind TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     qualified_name TEXT NOT NULL,
+                     signature TEXT NOT NULL,
+                     doc TEXT NOT NULL,
+                     start_line INTEGER NOT NULL,
+                     end_line INTEGER NOT NULL
+                 );
+                 CREATE TABLE edges (
+                     id INTEGER PRIMARY KEY,
+                     src_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                     src_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
+                     dst_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
+                     dst_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+                     dst_name TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     line INTEGER NOT NULL,
+                     confidence TEXT NOT NULL
+                 );
+                 INSERT INTO files(id, path, language, mtime_ns, size_bytes, line_count) VALUES
+                     (1, 'src/lib.rs', 'rust', 123, 10, 1),
+                     (2, 'src/a.cpp', 'cpp', 456, 10, 1),
+                     (3, 'src/app.py', 'python', 789, 10, 1);",
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        let ver: String = db
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, "5");
+
+        let files = db.get_all_files().unwrap();
+        assert_eq!(files["src/lib.rs"].mtime_ns, -1);
+        assert_eq!(files["src/a.cpp"].mtime_ns, -1);
+        assert_eq!(files["src/app.py"].mtime_ns, 789);
+
+        // Ensure `is_declaration` column exists and is readable.
+        let has_col: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM symbols WHERE is_declaration = 0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(has_col, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

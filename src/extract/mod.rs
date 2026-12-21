@@ -13,21 +13,38 @@ use crate::model::{ExtractedFile, Language};
 /// Maximum character length preserved for extracted symbol names and scope strings.
 pub const MAX_NAME_CHARS: usize = 256;
 
-/// Maximum wall-clock time allowed for a single file's tree-sitter parse.
-const PARSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Base wall-clock parse timeout for small files, scaled up proportionally with file size.
+const PARSE_TIMEOUT_BASE_MS: u64 = 2_000;
+const PARSE_TIMEOUT_MAX_MS: u64 = 6_000;
 
-/// Char-safe truncation for extracted identifiers/scope names.
-pub fn truncate_name(s: &str) -> String {
-    match s.char_indices().nth(MAX_NAME_CHARS) {
-        Some((byte_idx, _)) => s[..byte_idx].to_string(),
-        None => s.to_string(),
-    }
+fn parse_timeout_for_len(byte_len: usize) -> Duration {
+    let ms = PARSE_TIMEOUT_BASE_MS
+        .saturating_add((byte_len as u64) / 512)
+        .clamp(PARSE_TIMEOUT_BASE_MS, PARSE_TIMEOUT_MAX_MS);
+    Duration::from_millis(ms)
 }
 
-/// Parses `source` with a strict wall-clock timeout so pathological grammar inputs
+/// Char-safe tail-preserving truncation for extracted identifiers/scope names.
+/// Keeping the trailing characters preserves method names inside deeply nested scopes.
+pub fn truncate_name(s: &str) -> String {
+    let count = s.chars().count();
+    if count <= MAX_NAME_CHARS {
+        return s.to_string();
+    }
+    let skip = count - (MAX_NAME_CHARS - 1);
+    let byte_start = s
+        .char_indices()
+        .nth(skip)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    format!("…{}", &s[byte_start..])
+}
+
+/// Parses `source` with a size-proportional wall-clock timeout so pathological grammar inputs
 /// abort cleanly instead of stalling scans or MCP calls.
 pub fn parse_with_timeout(parser: &mut Parser, source: &str, lang_label: &str) -> Result<Tree> {
-    let deadline = Instant::now() + PARSE_TIMEOUT;
+    let timeout = parse_timeout_for_len(source.len());
+    let deadline = Instant::now() + timeout;
     let bytes = source.as_bytes();
     let mut timed_out = false;
     let mut callback = |byte_offset: usize, _position: tree_sitter::Point| -> &[u8] {
@@ -48,7 +65,10 @@ pub fn parse_with_timeout(parser: &mut Parser, source: &str, lang_label: &str) -
     let options = ParseOptions::new().progress_callback(&mut progress);
     let tree = parser.parse_with_options(&mut callback, None, Some(options));
     if timed_out {
-        bail!("{lang_label} parse timed out after {}s", PARSE_TIMEOUT.as_secs());
+        bail!(
+            "{lang_label} parse timed out after {:.1}s",
+            timeout.as_secs_f64()
+        );
     }
     tree.ok_or_else(|| anyhow::anyhow!("failed to parse {lang_label} source"))
 }
@@ -67,5 +87,40 @@ pub fn extract_file(language: Language, source: &str) -> Result<ExtractedFile> {
         Language::Wgsl => wgsl::WgslExtractor.extract(source),
         Language::Python => python::PythonExtractor.extract(source),
         Language::Cpp => cpp::CppExtractor.extract(source),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_name_preserves_tail_and_utf8_boundaries() {
+        let prefix = "é".repeat(400);
+        let a = format!("{prefix}::method_alpha");
+        let b = format!("{prefix}::method_beta");
+        let ta = truncate_name(&a);
+        let tb = truncate_name(&b);
+
+        assert!(ta.starts_with('…'));
+        assert!(ta.ends_with("::method_alpha"));
+        assert!(tb.ends_with("::method_beta"));
+        assert_ne!(ta, tb);
+        assert_eq!(ta.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(tb.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(truncate_name("short::name"), "short::name");
+    }
+
+    #[test]
+    fn parse_timeout_scales_with_file_size() {
+        let small = parse_timeout_for_len(0);
+        let mid = parse_timeout_for_len(512 * 1024);
+        let large = parse_timeout_for_len(2 * 1024 * 1024);
+        let huge = parse_timeout_for_len(100 * 1024 * 1024);
+
+        assert_eq!(small, Duration::from_millis(2_000));
+        assert!(mid > small);
+        assert!(large > mid);
+        assert_eq!(huge, Duration::from_millis(6_000));
     }
 }
