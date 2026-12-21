@@ -113,4 +113,4 @@ Before reading large `.rs` or `.wgsl` files, locate symbols and dependencies wit
 
 ## License
 
-MIT
+MIT + NO CLAUDE License (MITNC-1.0) (`LicenseRef-MITNC-1.0`) — see [LICENSE](LICENSE).
