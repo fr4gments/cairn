@@ -28,16 +28,16 @@ impl LanguageExtractor for WgslExtractor {
         let mut binding_names: HashSet<String> = HashSet::new();
         let mut fn_nodes: Vec<(usize, Node)> = Vec::new();
 
-        // Pass 1: collect top-level declarations and binding names.
-        collect_declarations(root, source, &mut file, &mut binding_names, &mut fn_nodes);
+        // Pass 1 (iterative): collect top-level declarations and binding names.
+        collect_declarations_iterative(root, source, &mut file, &mut binding_names, &mut fn_nodes);
 
-        // Pass 2: walk function bodies to extract Calls and ReadsUniform edges.
+        // Pass 2 (iterative): walk function bodies to extract Calls and ReadsUniform edges.
         let mut seen_calls: HashSet<(Option<usize>, String, u32)> = HashSet::new();
         let mut seen_uniforms: HashSet<(Option<usize>, String)> = HashSet::new();
 
         for (sym_idx, fn_node) in fn_nodes {
             if let Some(body) = find_child_by_kind(fn_node, "compound_statement") {
-                walk_body(
+                walk_body_iterative(
                     body,
                     source,
                     sym_idx,
@@ -53,22 +53,28 @@ impl LanguageExtractor for WgslExtractor {
     }
 }
 
-fn collect_declarations<'a>(
-    node: Node<'a>,
+fn collect_declarations_iterative<'a>(
+    root: Node<'a>,
     source: &str,
     file: &mut ExtractedFile,
     binding_names: &mut HashSet<String>,
     fn_nodes: &mut Vec<(usize, Node<'a>)>,
 ) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    let mut stack = Vec::new();
+    let mut cursor = root.walk();
+    let initial: Vec<Node<'a>> = root.children(&mut cursor).collect();
+    for child in initial.into_iter().rev() {
+        stack.push(child);
+    }
+
+    while let Some(child) = stack.pop() {
         match child.kind() {
             "function_declaration" => {
                 if let Some(name) = extract_decl_name(child, source, "fn") {
                     let attrs = collect_attributes(child, source);
-                    let is_stage = attrs
-                        .iter()
-                        .any(|a| a.contains("@vertex") || a.contains("@fragment") || a.contains("@compute"));
+                    let is_stage = attrs.iter().any(|a| {
+                        a.contains("@vertex") || a.contains("@fragment") || a.contains("@compute")
+                    });
                     let kind = if is_stage {
                         SymbolKind::ShaderStage
                     } else {
@@ -175,18 +181,20 @@ fn collect_declarations<'a>(
                     });
                 }
             }
-            _ => {
-                // Recurse into wrapper nodes if the grammar wraps global declarations.
-                if child.kind() == "global_decl" || child.kind() == "translation_unit" {
-                    collect_declarations(child, source, file, binding_names, fn_nodes);
+            "global_decl" | "translation_unit" => {
+                let mut inner_cursor = child.walk();
+                let children: Vec<Node<'a>> = child.children(&mut inner_cursor).collect();
+                for inner in children.into_iter().rev() {
+                    stack.push(inner);
                 }
             }
+            _ => {}
         }
     }
 }
 
-fn walk_body(
-    node: Node,
+fn walk_body_iterative(
+    root: Node,
     source: &str,
     src_sym_idx: usize,
     binding_names: &HashSet<String>,
@@ -194,14 +202,18 @@ fn walk_body(
     seen_calls: &mut HashSet<(Option<usize>, String, u32)>,
     seen_uniforms: &mut HashSet<(Option<usize>, String)>,
 ) {
-    let kind = node.kind();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
 
-    if kind == "type_constructor_or_function_call_expression"
-        || kind == "function_call_statement"
-        || kind == "call_expression"
-    {
-        if let Some(callee) = extract_callee_name(node, source) {
-            if !callee.is_empty() && !is_wgsl_builtin(&callee) {
+        if kind == "type_constructor_or_function_call_expression"
+            || kind == "function_call_statement"
+            || kind == "call_expression"
+        {
+            if let Some(callee) = extract_callee_name(node, source)
+                && !callee.is_empty()
+                && !is_wgsl_builtin(&callee)
+            {
                 let line = node.start_position().row as u32 + 1;
                 let key = (Some(src_sym_idx), callee.clone(), line);
                 if seen_calls.insert(key) {
@@ -213,34 +225,26 @@ fn walk_body(
                     });
                 }
             }
-        }
-    } else if kind == "identifier" {
-        if let Some(text) = node_text(node, source) {
-            if binding_names.contains(&text) {
-                let key = (Some(src_sym_idx), text.clone());
-                if seen_uniforms.insert(key) {
-                    file.edges.push(ExtractedEdge {
-                        src_symbol_index: Some(src_sym_idx),
-                        dst_name: text,
-                        kind: EdgeKind::ReadsUniform,
-                        line: node.start_position().row as u32 + 1,
-                    });
-                }
+        } else if kind == "identifier"
+            && let Some(text) = node_text(node, source)
+            && binding_names.contains(&text)
+        {
+            let key = (Some(src_sym_idx), text.clone());
+            if seen_uniforms.insert(key) {
+                file.edges.push(ExtractedEdge {
+                    src_symbol_index: Some(src_sym_idx),
+                    dst_name: text,
+                    kind: EdgeKind::ReadsUniform,
+                    line: node.start_position().row as u32 + 1,
+                });
             }
         }
-    }
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_body(
-            child,
-            source,
-            src_sym_idx,
-            binding_names,
-            file,
-            seen_calls,
-            seen_uniforms,
-        );
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
     }
 }
 
@@ -253,11 +257,7 @@ fn extract_callee_name(node: Node, source: &str) -> Option<String> {
             .last()
             .unwrap_or(before_generics)
             .trim();
-        if !ident.is_empty()
-            && ident
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
+        if !ident.is_empty() && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Some(ident.to_string());
         }
     }
@@ -265,16 +265,15 @@ fn extract_callee_name(node: Node, source: &str) -> Option<String> {
 }
 
 fn extract_decl_name(node: Node, source: &str, keyword: &str) -> Option<String> {
-    if let Some(n) = node.child_by_field_name("name") {
-        if let Some(t) = node_text(n, source) {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+    if let Some(n) = node.child_by_field_name("name")
+        && let Some(t) = node_text(n, source)
+    {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
         }
     }
 
-    // Fallback: look for the first identifier after the keyword child.
     let mut seen_kw = false;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -291,15 +290,14 @@ fn extract_decl_name(node: Node, source: &str, keyword: &str) -> Option<String> 
         }
     }
 
-    // Second fallback: first direct identifier child.
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if child.kind() == "identifier" {
-            if let Some(t) = node_text(child, source) {
-                let trimmed = t.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
+        if child.kind() == "identifier"
+            && let Some(t) = node_text(child, source)
+        {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
     }
@@ -308,27 +306,27 @@ fn extract_decl_name(node: Node, source: &str, keyword: &str) -> Option<String> 
 }
 
 fn extract_global_var_name(node: Node, source: &str) -> Option<String> {
-    if let Some(var_decl) = find_child_by_kind(node, "variable_declaration") {
-        if let Some(name) = extract_var_ident(var_decl, source) {
-            return Some(name);
-        }
+    if let Some(var_decl) = find_child_by_kind(node, "variable_declaration")
+        && let Some(name) = extract_var_ident(var_decl, source)
+    {
+        return Some(name);
     }
     extract_var_ident(node, source)
 }
 
 fn extract_var_ident(node: Node, source: &str) -> Option<String> {
-    if let Some(n) = node.child_by_field_name("name") {
-        if let Some(t) = node_text(n, source) {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+    if let Some(n) = node.child_by_field_name("name")
+        && let Some(t) = node_text(n, source)
+    {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
         }
     }
-    if let Some(ident_decl) = find_child_by_kind(node, "variable_identifier_declaration") {
-        if let Some(id) = find_child_by_kind(ident_decl, "identifier") {
-            return node_text(id, source).map(|s| s.trim().to_string());
-        }
+    if let Some(ident_decl) = find_child_by_kind(node, "variable_identifier_declaration")
+        && let Some(id) = find_child_by_kind(ident_decl, "identifier")
+    {
+        return node_text(id, source).map(|s| s.trim().to_string());
     }
     if let Some(id) = find_child_by_kind(node, "identifier") {
         return node_text(id, source).map(|s| s.trim().to_string());
@@ -340,14 +338,13 @@ fn collect_attributes(node: Node, source: &str) -> Vec<String> {
     let mut attrs = Vec::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if child.kind() == "attribute" {
-            if let Some(text) = node_text(child, source) {
-                attrs.push(collapse_ws(&text));
-            }
+        if child.kind() == "attribute"
+            && let Some(text) = node_text(child, source)
+        {
+            attrs.push(collapse_ws(&text));
         }
     }
 
-    // Also inspect immediately preceding sibling attribute nodes.
     let mut prev = node.prev_sibling();
     let mut prev_attrs = Vec::new();
     while let Some(sib) = prev {
@@ -461,7 +458,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 fn is_wgsl_builtin(name: &str) -> bool {
     matches!(
         name,
-        "vec2" | "vec3"
+        "vec2"
+            | "vec3"
             | "vec4"
             | "vec2f"
             | "vec3f"
@@ -671,14 +669,16 @@ fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         });
         assert!(!has_builtin, "builtins should be filtered out");
 
-        let has_u_frame_read = extracted.edges.iter().any(|e| {
-            e.kind == EdgeKind::ReadsUniform && e.dst_name == "u_frame"
-        });
+        let has_u_frame_read = extracted
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::ReadsUniform && e.dst_name == "u_frame");
         assert!(has_u_frame_read, "expected ReadsUniform edge for u_frame");
 
-        let has_tex_read = extracted.edges.iter().any(|e| {
-            e.kind == EdgeKind::ReadsUniform && e.dst_name == "t_albedo"
-        });
+        let has_tex_read = extracted
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::ReadsUniform && e.dst_name == "t_albedo");
         assert!(has_tex_read, "expected ReadsUniform edge for t_albedo");
     }
 
@@ -697,6 +697,28 @@ struct Light {
             .iter()
             .find(|s| s.name == "Light")
             .expect("should find Light");
-        assert!(light.doc.is_empty(), "detached header comment should not attach: {}", light.doc);
+        assert!(
+            light.doc.is_empty(),
+            "detached header comment should not attach: {}",
+            light.doc
+        );
+    }
+
+    #[test]
+    fn handles_deeply_nested_expression_without_stack_overflow() {
+        let depth = 8_000;
+        let mut src = String::with_capacity(depth * 2 + 64);
+        src.push_str("fn deep() -> f32 { return ");
+        for _ in 0..depth {
+            src.push('(');
+        }
+        src.push_str("1.0");
+        for _ in 0..depth {
+            src.push(')');
+        }
+        src.push_str("; }\n");
+
+        let extracted = WgslExtractor.extract(&src).expect("extract should succeed");
+        assert!(extracted.symbols.iter().any(|s| s.name == "deep"));
     }
 }

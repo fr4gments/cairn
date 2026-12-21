@@ -28,9 +28,17 @@ impl LanguageExtractor for PythonExtractor {
             file: ExtractedFile::default(),
             seen_edges: HashSet::new(),
         };
-        collector.walk(tree.root_node(), None, None, None, None);
+        collector.walk_iterative(tree.root_node());
         Ok(collector.file)
     }
+}
+
+struct WalkFrame<'tree> {
+    node: Node<'tree>,
+    parent_symbol_index: Option<usize>,
+    current_class: Option<String>,
+    enclosing_callable_index: Option<usize>,
+    decorated_node: Option<Node<'tree>>,
 }
 
 struct PythonCollector<'a> {
@@ -40,156 +48,192 @@ struct PythonCollector<'a> {
 }
 
 impl<'a> PythonCollector<'a> {
-    fn walk(
-        &mut self,
-        node: Node,
-        parent_symbol_index: Option<usize>,
-        current_class: Option<&str>,
-        enclosing_callable_index: Option<usize>,
-        decorated_node: Option<Node>,
-    ) {
-        match node.kind() {
-            "decorated_definition" => {
-                if let Some(def) = node.child_by_field_name("definition") {
-                    self.walk(
-                        def,
-                        parent_symbol_index,
-                        current_class,
-                        enclosing_callable_index,
-                        Some(node),
-                    );
-                }
-                return;
-            }
-            "class_definition" => {
-                if let Some(name_node) = node.child_by_field_name("name")
-                    && let Some(name) = self.node_text(name_node)
-                {
-                    let span_node = decorated_node.unwrap_or(node);
-                    let qualified_name = match current_class {
-                        Some(outer) => format!("{outer}::{name}"),
-                        None => name.clone(),
-                    };
-                    let doc = extract_docstring_or_comment(node, span_node, self.source);
-                    let signature = extract_signature(node, decorated_node, self.source);
-                    let idx = self.push_symbol(
-                        span_node,
-                        parent_symbol_index,
-                        SymbolKind::Class,
-                        name.clone(),
-                        qualified_name,
-                        signature,
-                        doc,
-                    );
-                    if let Some(body) = node.child_by_field_name("body") {
-                        self.walk(body, Some(idx), Some(name.as_str()), Some(idx), None);
-                    }
-                }
-                return;
-            }
-            "function_definition" => {
-                if let Some(name_node) = node.child_by_field_name("name")
-                    && let Some(name) = self.node_text(name_node)
-                {
-                    let span_node = decorated_node.unwrap_or(node);
-                    let (kind, qualified_name) = match current_class {
-                        Some(cls) => (SymbolKind::Method, format!("{cls}::{name}")),
-                        None => (SymbolKind::Function, name.clone()),
-                    };
-                    let doc = extract_docstring_or_comment(node, span_node, self.source);
-                    let signature = extract_signature(node, decorated_node, self.source);
-                    let idx = self.push_symbol(
-                        span_node,
-                        parent_symbol_index,
-                        kind,
-                        name,
-                        qualified_name,
-                        signature,
-                        doc,
-                    );
-                    if let Some(body) = node.child_by_field_name("body") {
-                        self.walk(body, Some(idx), current_class, Some(idx), None);
-                    }
-                }
-                return;
-            }
-            "assignment" if parent_symbol_index.is_none() => {
-                if let Some(left) = node.child_by_field_name("left")
-                    && left.kind() == "identifier"
-                    && let Some(name) = self.node_text(left)
-                    && is_constant_name(&name)
-                {
-                    let doc = extract_leading_comments(node, self.source);
-                    let signature = collapse_truncate(self.source.get(node.start_byte()..node.end_byte()).unwrap_or(""), 140);
-                    self.push_symbol(
-                        node,
-                        None,
-                        SymbolKind::Const,
-                        name.clone(),
-                        name,
-                        signature,
-                        doc,
-                    );
-                }
-            }
-            "call" => {
-                if let Some(func_node) = node.child_by_field_name("function") {
-                    let line = node.start_position().row as u32 + 1;
-                    let src = enclosing_callable_index.or(parent_symbol_index);
+    /// Iterative AST traversal backed by an explicit heap stack so deeply nested
+    /// inputs can never trigger a call-stack overflow.
+    fn walk_iterative<'tree>(&mut self, root: Node<'tree>) {
+        let mut stack = vec![WalkFrame {
+            node: root,
+            parent_symbol_index: None,
+            current_class: None,
+            enclosing_callable_index: None,
+            decorated_node: None,
+        }];
 
-                    match func_node.kind() {
-                        "identifier" => {
-                            if let Some(name) = self.node_text(func_node)
-                                && !is_noisy_call(&name)
-                            {
-                                self.push_edge(src, name, EdgeKind::Calls, line);
-                            }
+        while let Some(frame) = stack.pop() {
+            let node = frame.node;
+            let parent_symbol_index = frame.parent_symbol_index;
+            let current_class = frame.current_class;
+            let enclosing_callable_index = frame.enclosing_callable_index;
+            let decorated_node = frame.decorated_node;
+
+            match node.kind() {
+                "decorated_definition" => {
+                    if let Some(def) = node.child_by_field_name("definition") {
+                        stack.push(WalkFrame {
+                            node: def,
+                            parent_symbol_index,
+                            current_class,
+                            enclosing_callable_index,
+                            decorated_node: Some(node),
+                        });
+                    }
+                    continue;
+                }
+                "class_definition" => {
+                    if let Some(name_node) = node.child_by_field_name("name")
+                        && let Some(name) = self.node_text(name_node)
+                    {
+                        let span_node = decorated_node.unwrap_or(node);
+                        let qualified_name = match current_class.as_deref() {
+                            Some(outer) => format!("{outer}::{name}"),
+                            None => name.clone(),
+                        };
+                        let doc = extract_docstring_or_comment(node, span_node, self.source);
+                        let signature = extract_signature(node, decorated_node, self.source);
+                        let idx = self.push_symbol(
+                            span_node,
+                            parent_symbol_index,
+                            SymbolKind::Class,
+                            name.clone(),
+                            qualified_name,
+                            signature,
+                            doc,
+                        );
+                        if let Some(body) = node.child_by_field_name("body") {
+                            stack.push(WalkFrame {
+                                node: body,
+                                parent_symbol_index: Some(idx),
+                                current_class: Some(name),
+                                enclosing_callable_index: None,
+                                decorated_node: None,
+                            });
                         }
-                        "attribute" => {
-                            if let Some(attr) = func_node.child_by_field_name("attribute")
-                                && let Some(attr_name) = self.node_text(attr)
-                            {
-                                let obj_name = func_node
-                                    .child_by_field_name("object")
-                                    .and_then(|o| self.node_text(o));
-                                let dst = match (obj_name.as_deref(), current_class) {
-                                    (Some("self" | "cls"), Some(cls)) => {
-                                        format!("{cls}::{attr_name}")
-                                    }
-                                    _ => attr_name.clone(),
-                                };
-                                if !is_noisy_call(&attr_name) && !is_noisy_call(&dst) {
-                                    self.push_edge(src, dst, EdgeKind::Calls, line);
-                                }
-                            }
+                    }
+                    continue;
+                }
+                "function_definition" => {
+                    if let Some(name_node) = node.child_by_field_name("name")
+                        && let Some(name) = self.node_text(name_node)
+                    {
+                        let span_node = decorated_node.unwrap_or(node);
+                        // A nested `def` inside a method body is a local function,
+                        // not a method on the enclosing class.
+                        let is_method =
+                            enclosing_callable_index.is_none() && current_class.is_some();
+                        let (kind, qualified_name) = if is_method {
+                            (
+                                SymbolKind::Method,
+                                format!("{}::{name}", current_class.as_deref().unwrap()),
+                            )
+                        } else {
+                            (SymbolKind::Function, name.clone())
+                        };
+                        let doc = extract_docstring_or_comment(node, span_node, self.source);
+                        let signature = extract_signature(node, decorated_node, self.source);
+                        let idx = self.push_symbol(
+                            span_node,
+                            parent_symbol_index,
+                            kind,
+                            name,
+                            qualified_name,
+                            signature,
+                            doc,
+                        );
+                        if let Some(body) = node.child_by_field_name("body") {
+                            stack.push(WalkFrame {
+                                node: body,
+                                parent_symbol_index: Some(idx),
+                                current_class,
+                                enclosing_callable_index: Some(idx),
+                                decorated_node: None,
+                            });
                         }
-                        _ => {}
+                    }
+                    continue;
+                }
+                "assignment" if parent_symbol_index.is_none() => {
+                    if let Some(left) = node.child_by_field_name("left")
+                        && left.kind() == "identifier"
+                        && let Some(name) = self.node_text(left)
+                        && is_constant_name(&name)
+                    {
+                        let doc = extract_leading_comments(node, self.source);
+                        let signature = collapse_truncate(
+                            self.source.get(node.start_byte()..node.end_byte()).unwrap_or(""),
+                            140,
+                        );
+                        self.push_symbol(
+                            node,
+                            None,
+                            SymbolKind::Const,
+                            name.clone(),
+                            name,
+                            signature,
+                            doc,
+                        );
                     }
                 }
-            }
-            "import_statement" | "import_from_statement" => {
-                if let Some(raw) = self.node_text(node) {
-                    let cleaned = collapse_truncate(&raw, 120);
-                    if !cleaned.is_empty() {
+                "call" => {
+                    if let Some(func_node) = node.child_by_field_name("function") {
                         let line = node.start_position().row as u32 + 1;
                         let src = enclosing_callable_index.or(parent_symbol_index);
-                        self.push_edge(src, cleaned, EdgeKind::Imports, line);
+
+                        match func_node.kind() {
+                            "identifier" => {
+                                if let Some(name) = self.node_text(func_node)
+                                    && !is_noisy_call(&name)
+                                {
+                                    self.push_edge(src, name, EdgeKind::Calls, line);
+                                }
+                            }
+                            "attribute" => {
+                                if let Some(attr) = func_node.child_by_field_name("attribute")
+                                    && let Some(attr_name) = self.node_text(attr)
+                                {
+                                    let obj_name = func_node
+                                        .child_by_field_name("object")
+                                        .and_then(|o| self.node_text(o));
+                                    let dst = match (obj_name.as_deref(), current_class.as_deref())
+                                    {
+                                        (Some("self" | "cls"), Some(cls)) => {
+                                            format!("{cls}::{attr_name}")
+                                        }
+                                        _ => attr_name.clone(),
+                                    };
+                                    if !is_noisy_call(&attr_name) && !is_noisy_call(&dst) {
+                                        self.push_edge(src, dst, EdgeKind::Calls, line);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                return;
+                "import_statement" | "import_from_statement" => {
+                    if let Some(raw) = self.node_text(node) {
+                        let cleaned = collapse_truncate(&raw, 120);
+                        if !cleaned.is_empty() {
+                            let line = node.start_position().row as u32 + 1;
+                            let src = enclosing_callable_index.or(parent_symbol_index);
+                            self.push_edge(src, cleaned, EdgeKind::Imports, line);
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            _ => {}
-        }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.walk(
-                child,
-                parent_symbol_index,
-                current_class,
-                enclosing_callable_index,
-                None,
-            );
+            let mut cursor = node.walk();
+            let children: Vec<Node> = node.children(&mut cursor).collect();
+            for child in children.into_iter().rev() {
+                stack.push(WalkFrame {
+                    node: child,
+                    parent_symbol_index,
+                    current_class: current_class.clone(),
+                    enclosing_callable_index,
+                    decorated_node: None,
+                });
+            }
         }
     }
 
@@ -220,7 +264,13 @@ impl<'a> PythonCollector<'a> {
         idx
     }
 
-    fn push_edge(&mut self, src_symbol_index: Option<usize>, dst_name: String, kind: EdgeKind, line: u32) {
+    fn push_edge(
+        &mut self,
+        src_symbol_index: Option<usize>,
+        dst_name: String,
+        kind: EdgeKind,
+        line: u32,
+    ) {
         let key = (src_symbol_index, kind, dst_name.clone(), line);
         if self.seen_edges.insert(key) {
             self.file.edges.push(ExtractedEdge {
@@ -332,10 +382,11 @@ fn extract_leading_comments(node: Node, source: &str) -> String {
 
 fn unquote_python_string(raw: &str) -> String {
     let mut s = raw.trim();
-    // Strip optional prefixes like r, u, b, f
     while let Some(first) = s.chars().next() {
         if matches!(first, 'r' | 'R' | 'u' | 'U' | 'b' | 'B' | 'f' | 'F')
-            && s.chars().nth(1).is_some_and(|c| c == '"' || c == '\'' || c.is_ascii_alphabetic())
+            && s.chars()
+                .nth(1)
+                .is_some_and(|c| c == '"' || c == '\'' || c.is_ascii_alphabetic())
         {
             s = &s[first.len_utf8()..];
         } else {
@@ -343,7 +394,10 @@ fn unquote_python_string(raw: &str) -> String {
         }
     }
     for delim in ["\"\"\"", "'''", "\"", "'"] {
-        if let Some(inner) = s.strip_prefix(delim).and_then(|rest| rest.strip_suffix(delim)) {
+        if let Some(inner) = s
+            .strip_prefix(delim)
+            .and_then(|rest| rest.strip_suffix(delim))
+        {
             return inner.to_string();
         }
     }
@@ -451,8 +505,10 @@ class Simulation:
     """Pilote une simulation numérique."""
 
     def compute(self, x: float) -> float:
+        def inner_helper(v: float) -> float:
+            return v * 2.0
         print(x)
-        y = normalize(x)
+        y = normalize(inner_helper(x))
         return self.step(y)
 
     @staticmethod
@@ -467,7 +523,12 @@ class Simulation:
 "#;
         let extracted = PythonExtractor.extract(src).expect("extract should succeed");
 
-        assert!(extracted.symbols.iter().any(|s| s.kind == SymbolKind::Const && s.name == "MAX_STEPS"));
+        assert!(
+            extracted
+                .symbols
+                .iter()
+                .any(|s| s.kind == SymbolKind::Const && s.name == "MAX_STEPS")
+        );
 
         let norm = extracted
             .symbols
@@ -491,6 +552,14 @@ class Simulation:
             .expect("should find Simulation::compute");
         assert!(compute.parent_index.is_some());
 
+        let inner = extracted
+            .symbols
+            .iter()
+            .find(|s| s.name == "inner_helper")
+            .expect("should find inner_helper");
+        assert_eq!(inner.kind, SymbolKind::Function);
+        assert_eq!(inner.qualified_name, "inner_helper");
+
         let helper = extracted
             .symbols
             .iter()
@@ -498,27 +567,34 @@ class Simulation:
             .expect("should find decorated staticmethod");
         assert!(helper.signature.contains("@staticmethod"));
 
-        assert!(extracted
-            .symbols
-            .iter()
-            .any(|s| s.kind == SymbolKind::Method && s.qualified_name == "Simulation::run"));
+        assert!(
+            extracted
+                .symbols
+                .iter()
+                .any(|s| s.kind == SymbolKind::Method && s.qualified_name == "Simulation::run")
+        );
 
-        assert!(extracted
-            .edges
-            .iter()
-            .any(|e| e.kind == EdgeKind::Calls && e.dst_name == "Simulation::step"));
-        assert!(extracted
-            .edges
-            .iter()
-            .any(|e| e.kind == EdgeKind::Calls && e.dst_name == "normalize"));
-        assert!(!extracted
-            .edges
-            .iter()
-            .any(|e| e.kind == EdgeKind::Calls && e.dst_name == "print"));
-        assert!(extracted
-            .edges
-            .iter()
-            .any(|e| e.kind == EdgeKind::Imports && e.dst_name == "from dataclasses import dataclass"));
+        assert!(
+            extracted
+                .edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Calls && e.dst_name == "Simulation::step")
+        );
+        assert!(
+            extracted
+                .edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Calls && e.dst_name == "normalize")
+        );
+        assert!(
+            !extracted
+                .edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Calls && e.dst_name == "print")
+        );
+        assert!(extracted.edges.iter().any(|e| {
+            e.kind == EdgeKind::Imports && e.dst_name == "from dataclasses import dataclass"
+        }));
     }
 
     #[test]
@@ -532,5 +608,16 @@ class Simulation:
             .find(|s| s.name == "accentuee")
             .expect("should find fn");
         assert_eq!(sym.doc.chars().count(), 200);
+    }
+
+    #[test]
+    fn handles_deeply_chained_addition_without_stack_overflow() {
+        let mut src = String::from("def big_sum():\n    return 1");
+        for _ in 0..15_000 {
+            src.push_str(" + 1");
+        }
+        src.push('\n');
+        let extracted = PythonExtractor.extract(&src).expect("extract should succeed");
+        assert!(extracted.symbols.iter().any(|s| s.name == "big_sum"));
     }
 }

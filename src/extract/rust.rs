@@ -29,9 +29,16 @@ impl LanguageExtractor for RustExtractor {
             seen_edges: HashSet::new(),
         };
 
-        ctx.walk(tree.root_node(), None, None, None);
+        ctx.walk_iterative(tree.root_node());
         Ok(ctx.file)
     }
+}
+
+struct WalkFrame<'tree> {
+    node: Node<'tree>,
+    parent_symbol_index: Option<usize>,
+    current_impl_type: Option<String>,
+    enclosing_callable_index: Option<usize>,
 }
 
 struct WalkCtx<'a> {
@@ -41,228 +48,288 @@ struct WalkCtx<'a> {
 }
 
 impl<'a> WalkCtx<'a> {
-    fn walk(
-        &mut self,
-        node: Node,
-        parent_symbol_index: Option<usize>,
-        current_impl_type: Option<&str>,
-        enclosing_callable_index: Option<usize>,
-    ) {
-        let kind = node.kind();
+    /// Iterative AST traversal backed by an explicit heap stack so deeply nested
+    /// inputs can never trigger a call-stack overflow.
+    fn walk_iterative<'tree>(&mut self, root: Node<'tree>) {
+        let mut stack = vec![WalkFrame {
+            node: root,
+            parent_symbol_index: None,
+            current_impl_type: None,
+            enclosing_callable_index: None,
+        }];
 
-        match kind {
-            "function_item" | "function_signature_item" => {
-                let name = node
-                    .child_by_field_name("name")
-                    .and_then(|n| self.node_text(n))
-                    .unwrap_or_default();
+        while let Some(frame) = stack.pop() {
+            let node = frame.node;
+            let parent_symbol_index = frame.parent_symbol_index;
+            let current_impl_type = frame.current_impl_type;
+            let enclosing_callable_index = frame.enclosing_callable_index;
 
-                if !name.is_empty() {
-                    let is_method = current_impl_type.is_some();
-                    let sym_kind = if is_method {
-                        SymbolKind::Method
+            match node.kind() {
+                "function_item" | "function_signature_item" => {
+                    let name = node
+                        .child_by_field_name("name")
+                        .and_then(|n| self.node_text(n))
+                        .unwrap_or_default();
+
+                    if !name.is_empty() {
+                        // A nested `fn` inside a method body is a free helper function,
+                        // not a method on the enclosing impl type.
+                        let is_method =
+                            enclosing_callable_index.is_none() && current_impl_type.is_some();
+                        let sym_kind = if is_method {
+                            SymbolKind::Method
+                        } else {
+                            SymbolKind::Function
+                        };
+                        let qualified_name = if is_method {
+                            format!("{}::{name}", current_impl_type.as_deref().unwrap())
+                        } else {
+                            name.clone()
+                        };
+                        let idx = self.push_symbol(
+                            node,
+                            parent_symbol_index,
+                            sym_kind,
+                            name,
+                            qualified_name,
+                        );
+
+                        if let Some(body) = node.child_by_field_name("body") {
+                            stack.push(WalkFrame {
+                                node: body,
+                                parent_symbol_index: Some(idx),
+                                current_impl_type,
+                                enclosing_callable_index: Some(idx),
+                            });
+                        }
+                        continue;
+                    }
+                }
+                "struct_item" => {
+                    self.handle_simple_item(node, parent_symbol_index, SymbolKind::Struct);
+                    continue;
+                }
+                "enum_item" => {
+                    self.handle_simple_item(node, parent_symbol_index, SymbolKind::Enum);
+                    continue;
+                }
+                "type_item" => {
+                    self.handle_simple_item(node, parent_symbol_index, SymbolKind::TypeAlias);
+                    continue;
+                }
+                "const_item" => {
+                    let idx =
+                        self.handle_simple_item(node, parent_symbol_index, SymbolKind::Const);
+                    if let Some(val) = node.child_by_field_name("value") {
+                        stack.push(WalkFrame {
+                            node: val,
+                            parent_symbol_index: idx.or(parent_symbol_index),
+                            current_impl_type,
+                            enclosing_callable_index: idx.or(enclosing_callable_index),
+                        });
+                    }
+                    continue;
+                }
+                "static_item" => {
+                    let idx =
+                        self.handle_simple_item(node, parent_symbol_index, SymbolKind::Static);
+                    if let Some(val) = node.child_by_field_name("value") {
+                        stack.push(WalkFrame {
+                            node: val,
+                            parent_symbol_index: idx.or(parent_symbol_index),
+                            current_impl_type,
+                            enclosing_callable_index: idx.or(enclosing_callable_index),
+                        });
+                    }
+                    continue;
+                }
+                "macro_definition" => {
+                    self.handle_simple_item(node, parent_symbol_index, SymbolKind::Macro);
+                    continue;
+                }
+                "trait_item" => {
+                    let name = node
+                        .child_by_field_name("name")
+                        .and_then(|n| self.node_text(n))
+                        .unwrap_or_default();
+                    if !name.is_empty() {
+                        let idx = self.push_symbol(
+                            node,
+                            parent_symbol_index,
+                            SymbolKind::Trait,
+                            name.clone(),
+                            name.clone(),
+                        );
+                        if let Some(body) = node.child_by_field_name("body") {
+                            stack.push(WalkFrame {
+                                node: body,
+                                parent_symbol_index: Some(idx),
+                                current_impl_type: Some(name),
+                                enclosing_callable_index: None,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                "mod_item" => {
+                    let name = node
+                        .child_by_field_name("name")
+                        .and_then(|n| self.node_text(n))
+                        .unwrap_or_default();
+                    if !name.is_empty() {
+                        let idx = self.push_symbol(
+                            node,
+                            parent_symbol_index,
+                            SymbolKind::Module,
+                            name.clone(),
+                            name,
+                        );
+                        if let Some(body) = node.child_by_field_name("body") {
+                            stack.push(WalkFrame {
+                                node: body,
+                                parent_symbol_index: Some(idx),
+                                current_impl_type: None,
+                                enclosing_callable_index: None,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                "impl_item" => {
+                    let raw_type = node
+                        .child_by_field_name("type")
+                        .and_then(|n| self.node_text(n))
+                        .unwrap_or_default();
+                    let base_type = base_type_name(&raw_type);
+                    let trait_name = node
+                        .child_by_field_name("trait")
+                        .and_then(|n| self.node_text(n))
+                        .map(|t| base_type_name(&t));
+
+                    let impl_label = match trait_name {
+                        Some(tr) if !tr.is_empty() => format!("impl {tr} for {base_type}"),
+                        _ => format!("impl {base_type}"),
+                    };
+
+                    let idx = if !base_type.is_empty() {
+                        Some(self.push_symbol(
+                            node,
+                            parent_symbol_index,
+                            SymbolKind::Impl,
+                            impl_label.clone(),
+                            impl_label,
+                        ))
                     } else {
-                        SymbolKind::Function
+                        parent_symbol_index
                     };
-                    let qualified_name = match current_impl_type {
-                        Some(ty) => format!("{ty}::{name}"),
-                        None => name.to_string(),
+
+                    let next_impl_type = if base_type.is_empty() {
+                        current_impl_type
+                    } else {
+                        Some(base_type)
                     };
-                    let idx = self.push_symbol(node, parent_symbol_index, sym_kind, name, qualified_name);
 
                     if let Some(body) = node.child_by_field_name("body") {
-                        self.walk(body, Some(idx), current_impl_type, Some(idx));
+                        stack.push(WalkFrame {
+                            node: body,
+                            parent_symbol_index: idx,
+                            current_impl_type: next_impl_type,
+                            enclosing_callable_index: None,
+                        });
                     }
-                    return;
+                    continue;
                 }
-            }
-            "struct_item" => {
-                self.handle_simple_item(node, parent_symbol_index, SymbolKind::Struct);
-                return;
-            }
-            "enum_item" => {
-                self.handle_simple_item(node, parent_symbol_index, SymbolKind::Enum);
-                return;
-            }
-            "type_item" => {
-                self.handle_simple_item(node, parent_symbol_index, SymbolKind::TypeAlias);
-                return;
-            }
-            "const_item" => {
-                let idx = self.handle_simple_item(node, parent_symbol_index, SymbolKind::Const);
-                if let Some(val) = node.child_by_field_name("value") {
-                    self.walk(val, idx.or(parent_symbol_index), current_impl_type, idx.or(enclosing_callable_index));
-                }
-                return;
-            }
-            "static_item" => {
-                let idx = self.handle_simple_item(node, parent_symbol_index, SymbolKind::Static);
-                if let Some(val) = node.child_by_field_name("value") {
-                    self.walk(val, idx.or(parent_symbol_index), current_impl_type, idx.or(enclosing_callable_index));
-                }
-                return;
-            }
-            "macro_definition" => {
-                self.handle_simple_item(node, parent_symbol_index, SymbolKind::Macro);
-                return;
-            }
-            "trait_item" => {
-                let name = node
-                    .child_by_field_name("name")
-                    .and_then(|n| self.node_text(n))
-                    .unwrap_or_default();
-                if !name.is_empty() {
-                    let idx = self.push_symbol(
-                        node,
-                        parent_symbol_index,
-                        SymbolKind::Trait,
-                        name.clone(),
-                        name.clone(),
-                    );
-                    if let Some(body) = node.child_by_field_name("body") {
-                        self.walk(body, Some(idx), Some(&name), None);
-                    }
-                    return;
-                }
-            }
-            "mod_item" => {
-                let name = node
-                    .child_by_field_name("name")
-                    .and_then(|n| self.node_text(n))
-                    .unwrap_or_default();
-                if !name.is_empty() {
-                    let idx = self.push_symbol(
-                        node,
-                        parent_symbol_index,
-                        SymbolKind::Module,
-                        name.clone(),
-                        name,
-                    );
-                    if let Some(body) = node.child_by_field_name("body") {
-                        self.walk(body, Some(idx), None, None);
-                    }
-                    return;
-                }
-            }
-            "impl_item" => {
-                let raw_type = node
-                    .child_by_field_name("type")
-                    .and_then(|n| self.node_text(n))
-                    .unwrap_or_default();
-                let base_type = base_type_name(&raw_type);
-                let trait_name = node
-                    .child_by_field_name("trait")
-                    .and_then(|n| self.node_text(n))
-                    .map(|t| base_type_name(&t));
+                "call_expression" => {
+                    if let Some(func_node) = node.child_by_field_name("function") {
+                        let line = node.start_position().row as u32 + 1;
+                        let src = enclosing_callable_index.or(parent_symbol_index);
 
-                let impl_label = match trait_name {
-                    Some(tr) if !tr.is_empty() => format!("impl {tr} for {base_type}"),
-                    _ => format!("impl {base_type}"),
-                };
-
-                let idx = if !base_type.is_empty() {
-                    Some(self.push_symbol(
-                        node,
-                        parent_symbol_index,
-                        SymbolKind::Impl,
-                        impl_label.clone(),
-                        impl_label,
-                    ))
-                } else {
-                    parent_symbol_index
-                };
-
-                let next_impl_type = if base_type.is_empty() {
-                    current_impl_type
-                } else {
-                    Some(base_type.as_str())
-                };
-
-                if let Some(body) = node.child_by_field_name("body") {
-                    self.walk(body, idx, next_impl_type, None);
-                }
-                return;
-            }
-            "call_expression" => {
-                if let Some(func_node) = node.child_by_field_name("function") {
-                    let line = node.start_position().row as u32 + 1;
-                    let src = enclosing_callable_index.or(parent_symbol_index);
-
-                    match func_node.kind() {
-                        "identifier" => {
-                            if let Some(name) = self.node_text(func_node) {
-                                if !is_noisy_call(&name) {
+                        match func_node.kind() {
+                            "identifier" => {
+                                if let Some(name) = self.node_text(func_node)
+                                    && !is_noisy_call(&name)
+                                {
                                     self.push_edge(src, name, EdgeKind::Calls, line);
                                 }
                             }
-                        }
-                        "scoped_identifier" => {
-                            if let Some(raw) = self.node_text(func_node) {
-                                let dst = rewrite_scoped_call(&raw, current_impl_type);
-                                let tail = dst.rsplit("::").next().unwrap_or(&dst);
-                                if !dst.is_empty() && !is_noisy_call(&dst) && !is_noisy_call(tail) {
-                                    self.push_edge(src, dst, EdgeKind::Calls, line);
-                                }
-                            }
-                        }
-                        "field_expression" => {
-                            if let Some(field) = func_node.child_by_field_name("field") {
-                                if let Some(name) = self.node_text(field) {
-                                    if !is_noisy_call(&name) {
-                                        self.push_edge(src, name, EdgeKind::Calls, line);
+                            "scoped_identifier" => {
+                                if let Some(raw) = self.node_text(func_node) {
+                                    let dst = rewrite_scoped_call(
+                                        &raw,
+                                        current_impl_type.as_deref(),
+                                    );
+                                    let tail = dst.rsplit("::").next().unwrap_or(&dst);
+                                    if !dst.is_empty()
+                                        && !is_noisy_call(&dst)
+                                        && !is_noisy_call(tail)
+                                    {
+                                        self.push_edge(src, dst, EdgeKind::Calls, line);
                                     }
                                 }
                             }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            "macro_invocation" => {
-                if let Some(macro_node) = node.child_by_field_name("macro") {
-                    if let Some(macro_name) = self.node_text(macro_node) {
-                        let line = node.start_position().row as u32 + 1;
-                        let src = enclosing_callable_index.or(parent_symbol_index);
-                        if matches!(macro_name.as_str(), "include_str" | "include_bytes" | "include") {
-                            let mut cursor = node.walk();
-                            for child in node.children(&mut cursor) {
-                                if child.kind() == "token_tree" {
-                                    if let Some(path) = self.find_first_string_literal(child) {
-                                        self.push_edge(src, path, EdgeKind::IncludesFile, line);
-                                    }
-                                    break;
+                            "field_expression" => {
+                                if let Some(field) = func_node.child_by_field_name("field")
+                                    && let Some(name) = self.node_text(field)
+                                    && !is_noisy_call(&name)
+                                {
+                                    self.push_edge(src, name, EdgeKind::Calls, line);
                                 }
                             }
-                        } else if macro_name == "concat" {
-                            // Tree-sitter keeps nested macro calls inside `concat!(...)` as raw tokens.
-                            let mut cursor = node.walk();
-                            for child in node.children(&mut cursor) {
-                                if child.kind() == "token_tree" {
-                                    self.extract_nested_includes(child, src);
-                                    break;
-                                }
-                            }
+                            _ => {}
                         }
                     }
                 }
-            }
-            "use_declaration" => {
-                if let Some(raw) = self.node_text(node) {
-                    let cleaned = clean_use_path(&raw);
-                    if !cleaned.is_empty() {
+                "macro_invocation" => {
+                    if let Some(macro_node) = node.child_by_field_name("macro")
+                        && let Some(macro_name) = self.node_text(macro_node)
+                    {
                         let line = node.start_position().row as u32 + 1;
                         let src = enclosing_callable_index.or(parent_symbol_index);
-                        self.push_edge(src, cleaned, EdgeKind::Imports, line);
+                        let mut cursor = node.walk();
+                        let tree_node = node
+                            .children(&mut cursor)
+                            .find(|c| c.kind() == "token_tree");
+                        if let Some(tt) = tree_node {
+                            if matches!(
+                                macro_name.as_str(),
+                                "include_str" | "include_bytes" | "include"
+                            ) {
+                                if let Some(path) = self.find_first_direct_string_literal(tt) {
+                                    self.push_edge(src, path, EdgeKind::IncludesFile, line);
+                                }
+                            } else if macro_name == "concat" {
+                                self.extract_nested_includes(tt, src);
+                            } else {
+                                self.extract_macro_calls(tt, src, current_impl_type.as_deref());
+                            }
+                        }
                     }
+                    continue;
                 }
-                return;
+                "use_declaration" => {
+                    if let Some(raw) = self.node_text(node) {
+                        let cleaned = clean_use_path(&raw);
+                        if !cleaned.is_empty() {
+                            let line = node.start_position().row as u32 + 1;
+                            let src = enclosing_callable_index.or(parent_symbol_index);
+                            self.push_edge(src, cleaned, EdgeKind::Imports, line);
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            _ => {}
-        }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.walk(child, parent_symbol_index, current_impl_type, enclosing_callable_index);
+            let mut cursor = node.walk();
+            let children: Vec<Node> = node.children(&mut cursor).collect();
+            for child in children.into_iter().rev() {
+                stack.push(WalkFrame {
+                    node: child,
+                    parent_symbol_index,
+                    current_impl_type: current_impl_type.clone(),
+                    enclosing_callable_index,
+                });
+            }
         }
     }
 
@@ -308,7 +375,13 @@ impl<'a> WalkCtx<'a> {
         idx
     }
 
-    fn push_edge(&mut self, src_symbol_index: Option<usize>, dst_name: String, kind: EdgeKind, line: u32) {
+    fn push_edge(
+        &mut self,
+        src_symbol_index: Option<usize>,
+        dst_name: String,
+        kind: EdgeKind,
+        line: u32,
+    ) {
         let key = (src_symbol_index, kind, dst_name.clone(), line);
         if self.seen_edges.insert(key) {
             self.file.edges.push(ExtractedEdge {
@@ -325,19 +398,23 @@ impl<'a> WalkCtx<'a> {
         Some(slice.to_string())
     }
 
+    /// Extracts `include_str!("...")` / `include_bytes!("...")` / `include!("...")`
+    /// nested inside `concat!(...)`, without descending into unrelated macros like `env!`.
     fn extract_nested_includes(&mut self, tree: Node, src: Option<usize>) {
         let mut cursor = tree.walk();
         let children: Vec<Node> = tree.children(&mut cursor).collect();
         let mut i = 0;
         while i + 2 < children.len() {
-            if children[i].kind() == "identifier" && children[i + 1].kind() == "!" && children[i + 2].kind() == "token_tree" {
-                if let Some(name) = self.node_text(children[i]) {
-                    if matches!(name.as_str(), "include_str" | "include_bytes" | "include") {
-                        if let Some(path) = self.find_first_string_literal(children[i + 2]) {
-                            let line = children[i].start_position().row as u32 + 1;
-                            self.push_edge(src, path, EdgeKind::IncludesFile, line);
-                        }
-                    }
+            if children[i].kind() == "identifier"
+                && children[i + 1].kind() == "!"
+                && children[i + 2].kind() == "token_tree"
+            {
+                if let Some(name) = self.node_text(children[i])
+                    && matches!(name.as_str(), "include_str" | "include_bytes" | "include")
+                    && let Some(path) = self.find_first_direct_string_literal(children[i + 2])
+                {
+                    let line = children[i].start_position().row as u32 + 1;
+                    self.push_edge(src, path, EdgeKind::IncludesFile, line);
                 }
                 i += 3;
                 continue;
@@ -346,22 +423,105 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
-    fn find_first_string_literal(&self, node: Node) -> Option<String> {
-        match node.kind() {
-            "string_literal" | "raw_string_literal" => {
-                let raw = self.node_text(node)?;
-                return unquote_rust_string(&raw);
-            }
-            _ => {}
-        }
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if let Some(found) = self.find_first_string_literal(child) {
-                return Some(found);
+    /// Finds the first string literal that is a direct argument inside a macro `token_tree`,
+    /// skipping nested macro invocations such as `env!("CARGO_MANIFEST_DIR")`.
+    fn find_first_direct_string_literal(&self, root_tt: Node) -> Option<String> {
+        let mut stack = vec![root_tt];
+        while let Some(node) = stack.pop() {
+            let mut cursor = node.walk();
+            let children: Vec<Node> = node.children(&mut cursor).collect();
+            let mut i = 0;
+            while i < children.len() {
+                let ch = children[i];
+                // Skip nested macro calls like `env!("CARGO_MANIFEST_DIR")`.
+                if ch.kind() == "identifier"
+                    && i + 2 < children.len()
+                    && children[i + 1].kind() == "!"
+                    && children[i + 2].kind() == "token_tree"
+                {
+                    i += 3;
+                    continue;
+                }
+                if ch.kind() == "string_literal" || ch.kind() == "raw_string_literal" {
+                    if let Some(raw) = self.node_text(ch)
+                        && let Some(unquoted) = unquote_rust_string(&raw)
+                    {
+                        return Some(unquoted);
+                    }
+                } else if ch.kind() == "token_tree" {
+                    stack.push(ch);
+                }
+                i += 1;
             }
         }
         None
+    }
+
+    /// Heuristic extraction of function/method calls hidden inside raw macro token trees
+    /// (e.g., `assert_eq!(checked(), 2)`, `vec![compute()]`, `println!("{}", fmt_val())`).
+    fn extract_macro_calls(
+        &mut self,
+        root_tt: Node,
+        src: Option<usize>,
+        current_impl_type: Option<&str>,
+    ) {
+        let mut stack = vec![root_tt];
+        while let Some(tt) = stack.pop() {
+            let mut cursor = tt.walk();
+            let children: Vec<Node> = tt.children(&mut cursor).collect();
+            let mut i = 0;
+            while i < children.len() {
+                let ch = children[i];
+                if ch.kind() == "token_tree" {
+                    stack.push(ch);
+                    i += 1;
+                    continue;
+                }
+
+                // Skip nested macro invocations (`foo!(...)`) as macro calls themselves,
+                // while still descending into their argument token tree.
+                if ch.kind() == "identifier"
+                    && i + 2 < children.len()
+                    && children[i + 1].kind() == "!"
+                    && children[i + 2].kind() == "token_tree"
+                {
+                    stack.push(children[i + 2]);
+                    i += 3;
+                    continue;
+                }
+
+                // Match `ident ( ... )` or `Type::ident ( ... )`.
+                if ch.kind() == "identifier"
+                    && i + 1 < children.len()
+                    && children[i + 1].kind() == "token_tree"
+                    && self
+                        .source
+                        .get(children[i + 1].start_byte()..children[i + 1].end_byte())
+                        .is_some_and(|s| s.starts_with('('))
+                {
+                    let line = ch.start_position().row as u32 + 1;
+                    let name = self.node_text(ch).unwrap_or_default();
+                    let dst = if i >= 2
+                        && children[i - 1].kind() == "::"
+                        && children[i - 2].kind() == "identifier"
+                    {
+                        let prefix = self.node_text(children[i - 2]).unwrap_or_default();
+                        rewrite_scoped_call(&format!("{prefix}::{name}"), current_impl_type)
+                    } else {
+                        name
+                    };
+                    let tail = dst.rsplit("::").next().unwrap_or(&dst);
+                    if !dst.is_empty() && !is_noisy_call(&dst) && !is_noisy_call(tail) {
+                        self.push_edge(src, dst, EdgeKind::Calls, line);
+                    }
+                    stack.push(children[i + 1]);
+                    i += 2;
+                    continue;
+                }
+
+                i += 1;
+            }
+        }
     }
 }
 
@@ -392,7 +552,10 @@ fn extract_doc(node: Node, source: &str) -> String {
             "line_comment" => {
                 if let Some(text) = source.get(sib.start_byte()..sib.end_byte()) {
                     let trimmed = text.trim();
-                    if let Some(rest) = trimmed.strip_prefix("///").or_else(|| trimmed.strip_prefix("//!")) {
+                    if let Some(rest) = trimmed
+                        .strip_prefix("///")
+                        .or_else(|| trimmed.strip_prefix("//!"))
+                    {
                         lines.push(rest.trim().to_string());
                     } else {
                         break;
@@ -418,8 +581,34 @@ fn extract_doc(node: Node, source: &str) -> String {
 }
 
 fn base_type_name(raw: &str) -> String {
-    let trimmed = raw.trim().trim_start_matches('&').trim();
-    let before_generics = trimmed.split('<').next().unwrap_or(trimmed).trim();
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('\'') {
+            let end = rest
+                .find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(rest.len());
+            s = rest[end..].trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("mut")
+            && rest.starts_with(char::is_whitespace)
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("dyn")
+            && rest.starts_with(char::is_whitespace)
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    let before_generics = s.split('<').next().unwrap_or(s).trim();
     before_generics
         .rsplit("::")
         .next()
@@ -429,16 +618,19 @@ fn base_type_name(raw: &str) -> String {
 }
 
 fn rewrite_scoped_call(raw: &str, current_impl_type: Option<&str>) -> String {
-    let mut segments: Vec<&str> = raw.split("::").map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let mut segments: Vec<&str> = raw
+        .split("::")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     if segments.is_empty() {
         return String::new();
     }
 
-    let first_is_self = segments.first() == Some(&"Self");
-    if first_is_self {
-        if let Some(ty) = current_impl_type {
-            segments[0] = ty;
-        }
+    if segments.first() == Some(&"Self")
+        && let Some(ty) = current_impl_type
+    {
+        segments[0] = ty;
     }
 
     let len = segments.len();
@@ -470,7 +662,7 @@ fn clean_use_path(raw: &str) -> String {
 
 fn unquote_rust_string(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if let Some(rest) = s.strip_prefix("r") {
+    if let Some(rest) = s.strip_prefix('r') {
         let hashes = rest.bytes().take_while(|&b| b == b'#').count();
         let after_hashes = &rest[hashes..];
         let inner = after_hashes.strip_prefix('"')?;
@@ -612,7 +804,10 @@ fn auxiliaire() {}
         let has_self_rewrite = extracted.edges.iter().any(|e| {
             e.kind == EdgeKind::Calls && e.dst_name == "MoteurPeinture::calculer_base"
         });
-        assert!(has_self_rewrite, "expected Self:: rewrite to MoteurPeinture::calculer_base");
+        assert!(
+            has_self_rewrite,
+            "expected Self:: rewrite to MoteurPeinture::calculer_base"
+        );
 
         let has_aux_call = extracted
             .edges
@@ -636,7 +831,10 @@ fn auxiliaire() {}
             .edges
             .iter()
             .any(|e| e.kind == EdgeKind::Imports && e.dst_name == "crate::rendu::palette");
-        assert!(has_import, "expected Imports edge for crate::rendu::palette");
+        assert!(
+            has_import,
+            "expected Imports edge for crate::rendu::palette"
+        );
 
         let has_pub_import = extracted
             .edges
@@ -674,7 +872,25 @@ pub const FORWARD_SOURCE: &str = concat!(
             .filter(|e| e.kind == EdgeKind::IncludesFile)
             .map(|e| e.dst_name.as_str())
             .collect();
-        assert_eq!(includes, vec!["../shaders/pbr_brdf.wgsl", "../shaders/suspension.wgsl"]);
+        assert_eq!(
+            includes,
+            vec!["../shaders/pbr_brdf.wgsl", "../shaders/suspension.wgsl"]
+        );
+    }
+
+    #[test]
+    fn ignores_env_macro_in_include_str() {
+        let src = r#"
+const S: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/a.wgsl"));
+"#;
+        let extracted = RustExtractor.extract(src).expect("extract should succeed");
+        let includes: Vec<&str> = extracted
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::IncludesFile)
+            .map(|e| e.dst_name.as_str())
+            .collect();
+        assert!(!includes.contains(&"CARGO_MANIFEST_DIR"));
     }
 
     #[test]
@@ -689,14 +905,84 @@ pub trait LanguageExtractor {
         let lang_sig = extracted
             .symbols
             .iter()
-            .find(|s| s.kind == SymbolKind::Method && s.qualified_name == "LanguageExtractor::language")
+            .find(|s| {
+                s.kind == SymbolKind::Method && s.qualified_name == "LanguageExtractor::language"
+            })
             .expect("should find LanguageExtractor::language");
         assert!(lang_sig.parent_index.is_some());
         let extract_sig = extracted
             .symbols
             .iter()
-            .find(|s| s.kind == SymbolKind::Method && s.qualified_name == "LanguageExtractor::extract")
+            .find(|s| {
+                s.kind == SymbolKind::Method && s.qualified_name == "LanguageExtractor::extract"
+            })
             .expect("should find LanguageExtractor::extract");
         assert!(extract_sig.parent_index.is_some());
+    }
+
+    #[test]
+    fn strips_lifetime_and_mut_from_impl_target() {
+        let src = r#"
+impl<'a> Show for &'a mut Foo<i32> {
+    fn show(&self) {
+        fn inner() {}
+        inner();
+    }
+}
+"#;
+        let extracted = RustExtractor.extract(src).expect("extract should succeed");
+        assert!(
+            extracted
+                .symbols
+                .iter()
+                .any(|s| s.kind == SymbolKind::Method && s.qualified_name == "Foo::show")
+        );
+        let inner = extracted
+            .symbols
+            .iter()
+            .find(|s| s.name == "inner")
+            .expect("should find inner");
+        assert_eq!(inner.kind, SymbolKind::Function);
+        assert_eq!(inner.qualified_name, "inner");
+    }
+
+    #[test]
+    fn extracts_calls_inside_macros() {
+        let src = r#"
+fn checked() -> i32 { 2 }
+fn run_tests() {
+    assert_eq!(checked(), 2);
+    let _v = vec![helper_val()];
+    println!("{}", fmt_val());
+}
+"#;
+        let extracted = RustExtractor.extract(src).expect("extract should succeed");
+        let calls: Vec<&str> = extracted
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| e.dst_name.as_str())
+            .collect();
+        assert!(calls.contains(&"checked"), "expected checked in {calls:?}");
+        assert!(calls.contains(&"helper_val"), "expected helper_val in {calls:?}");
+        assert!(calls.contains(&"fmt_val"), "expected fmt_val in {calls:?}");
+    }
+
+    #[test]
+    fn handles_deeply_nested_parens_without_stack_overflow() {
+        let depth = 10_000;
+        let mut src = String::with_capacity(depth * 2 + 32);
+        src.push_str("fn deep() { let _ = ");
+        for _ in 0..depth {
+            src.push('(');
+        }
+        src.push('1');
+        for _ in 0..depth {
+            src.push(')');
+        }
+        src.push_str("; }\n");
+
+        let extracted = RustExtractor.extract(&src).expect("extract should succeed");
+        assert!(extracted.symbols.iter().any(|s| s.name == "deep"));
     }
 }
