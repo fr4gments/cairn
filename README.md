@@ -14,9 +14,10 @@ Instead of burning thousands of tokens reading entire 1,000+ line source files j
 Supported languages:
 - **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting), `use` imports, and `include_*!` links.
 - **WGSL** (`.wgsl`) — shader stages (`@vertex`, `@fragment`, `@compute`), functions, structs, `@group/@binding` uniforms/textures, consts, aliases, user function calls (with intrinsic filtering), and uniform/binding reads.
+- **Python** (`.py`, `.pyi`) — classes, functions (including `async def` and decorators), methods (with `self.`/`cls.` rewriting to `Class::method`), uppercase constants, docstrings, calls (with builtin filtering), and `import` statements.
 
 Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
-- Python, C/C++, JavaScript/TypeScript, HTML/CSS, Assembly.
+- C/C++, JavaScript/TypeScript, HTML/CSS, Assembly.
 
 ## Install
 
@@ -103,7 +104,7 @@ Before reading large `.rs` or `.wgsl` files, locate symbols and dependencies wit
 ## Architecture
 
 - `src/model.rs` — normalized symbol, edge, and report types.
-- `src/extract/` — pluggable tree-sitter extractors (`rust.rs`, `wgsl.rs`).
+- `src/extract/` — pluggable tree-sitter extractors (`rust.rs`, `wgsl.rs`, `python.rs`).
 - `src/db.rs` — SQLite schema (`meta`, `files`, `symbols`, `edges`, `symbols_fts` FTS5) + cross-file edge resolver.
 - `src/scanner.rs` — `.gitignore`-aware incremental scanner (`ignore` crate).
 - `src/query.rs` — target resolver and compact plain-text formatters.

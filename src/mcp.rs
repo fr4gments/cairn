@@ -195,7 +195,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search query." },
-                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl)." },
+                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python)." },
                     "kind": { "type": "string", "description": "Optional symbol kind filter (fn, method, struct, shader, ...)." },
                     "limit": { "type": "integer", "description": "Max results (default 25)." }
                 },

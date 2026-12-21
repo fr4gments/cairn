@@ -59,14 +59,21 @@ pub fn resolve_target(db: &Database, target: &str) -> Result<SymbolRecord> {
 }
 
 fn split_file_and_symbol(target: &str) -> Option<(&str, &str)> {
-    if target.contains("::") {
-        return None;
+    let bytes = target.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b':' {
+            let prev_colon = i > 0 && bytes[i - 1] == b':';
+            let next_colon = i + 1 < bytes.len() && bytes[i + 1] == b':';
+            if !prev_colon && !next_colon {
+                let lhs = &target[..i];
+                let rhs = &target[i + 1..];
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    return Some((lhs, rhs));
+                }
+            }
+        }
     }
-    let (lhs, rhs) = target.split_once(':')?;
-    if lhs.is_empty() || rhs.is_empty() || rhs.contains(':') {
-        return None;
-    }
-    Some((lhs, rhs))
+    None
 }
 
 pub fn cmd_map(db: &Database, limit: usize) -> Result<String> {

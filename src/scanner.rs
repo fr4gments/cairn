@@ -122,10 +122,16 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
 }
 
 fn is_skipped_path(rel_path: &str) -> bool {
-    rel_path.starts_with(".cairn/")
-        || rel_path.contains("/.cairn/")
-        || rel_path.starts_with("target/")
-        || rel_path.contains("/target/")
+    const SKIP_DIRS: &[&str] = &[
+        ".cairn",
+        "target",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".mypy_cache",
+        ".pytest_cache",
+    ];
+    rel_path.split('/').any(|seg| SKIP_DIRS.contains(&seg))
 }
 
 #[cfg(test)]
@@ -138,7 +144,12 @@ mod tests {
         assert!(is_skipped_path("sub/.cairn/index.db"));
         assert!(is_skipped_path("target/debug/cairn"));
         assert!(is_skipped_path("crates/a/target/release/lib.rs"));
+        assert!(is_skipped_path("pkg/__pycache__/mod.py"));
+        assert!(is_skipped_path(".venv/lib/python3.12/site.py"));
+        assert!(is_skipped_path("app/venv/bin/activate.py"));
+        assert!(is_skipped_path(".pytest_cache/v/cache.py"));
         assert!(!is_skipped_path("src/main.rs"));
         assert!(!is_skipped_path("shaders/peint.wgsl"));
+        assert!(!is_skipped_path("scripts/train.py"));
     }
 }

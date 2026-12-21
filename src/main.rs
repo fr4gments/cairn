@@ -132,7 +132,7 @@ fn main() -> Result<()> {
             let lang_filter = match lang {
                 Some(ref s) => Some(
                     Language::from_str_loose(s)
-                        .ok_or_else(|| anyhow::anyhow!("unknown language '{s}' (expected rust or wgsl)"))?,
+                        .ok_or_else(|| anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, or python)"))?,
                 ),
                 None => None,
             };

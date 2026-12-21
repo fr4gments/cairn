@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum Language {
     Rust,
     Wgsl,
+    Python,
 }
 
 impl Language {
@@ -12,6 +13,7 @@ impl Language {
         match self {
             Language::Rust => "rust",
             Language::Wgsl => "wgsl",
+            Language::Python => "python",
         }
     }
 
@@ -19,6 +21,7 @@ impl Language {
         match ext.to_ascii_lowercase().as_str() {
             "rs" => Some(Language::Rust),
             "wgsl" => Some(Language::Wgsl),
+            "py" | "pyi" => Some(Language::Python),
             _ => None,
         }
     }
@@ -27,6 +30,7 @@ impl Language {
         match s.to_ascii_lowercase().as_str() {
             "rs" | "rust" => Some(Language::Rust),
             "wgsl" | "shader" => Some(Language::Wgsl),
+            "py" | "python" | "pyi" => Some(Language::Python),
             _ => None,
         }
     }
@@ -39,6 +43,7 @@ pub enum SymbolKind {
     Method,
     ShaderStage,
     Struct,
+    Class,
     Enum,
     Trait,
     Impl,
@@ -57,6 +62,7 @@ impl SymbolKind {
             SymbolKind::Method => "method",
             SymbolKind::ShaderStage => "shader",
             SymbolKind::Struct => "struct",
+            SymbolKind::Class => "class",
             SymbolKind::Enum => "enum",
             SymbolKind::Trait => "trait",
             SymbolKind::Impl => "impl",
@@ -75,6 +81,7 @@ impl SymbolKind {
             "method" => SymbolKind::Method,
             "shader" | "shader_stage" => SymbolKind::ShaderStage,
             "struct" => SymbolKind::Struct,
+            "class" => SymbolKind::Class,
             "enum" => SymbolKind::Enum,
             "trait" => SymbolKind::Trait,
             "impl" => SymbolKind::Impl,
