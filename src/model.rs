@@ -6,6 +6,7 @@ pub enum Language {
     Rust,
     Wgsl,
     Python,
+    Cpp,
 }
 
 impl Language {
@@ -14,6 +15,7 @@ impl Language {
             Language::Rust => "rust",
             Language::Wgsl => "wgsl",
             Language::Python => "python",
+            Language::Cpp => "cpp",
         }
     }
 
@@ -22,6 +24,8 @@ impl Language {
             "rs" => Some(Language::Rust),
             "wgsl" => Some(Language::Wgsl),
             "py" | "pyi" => Some(Language::Python),
+            "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "h" | "ipp" | "tpp"
+            | "inl" => Some(Language::Cpp),
             _ => None,
         }
     }
@@ -31,6 +35,7 @@ impl Language {
             "rs" | "rust" => Some(Language::Rust),
             "wgsl" | "shader" => Some(Language::Wgsl),
             "py" | "python" | "pyi" => Some(Language::Python),
+            "cpp" | "c++" | "cxx" | "cc" | "hpp" | "hh" | "hxx" | "h" => Some(Language::Cpp),
             _ => None,
         }
     }

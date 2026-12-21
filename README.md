@@ -9,15 +9,16 @@ Instead of burning thousands of tokens reading entire 1,000+ line source files j
 - **Cross-file Rust ↔ WGSL linking** — resolves `include_str!`, `include_bytes!`, `include!` (including nested calls inside `concat!(...)`) and links WGSL calls across concatenated shader modules.
 - **Dual interface** — compact plain-text CLI and stdio JSON-RPC 2.0 **MCP server** sharing the same query engine.
 
-## Status (v0.3)
+## Status (v0.4)
 
 Supported languages:
 - **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting), `use` imports, and `include_*!` links.
 - **WGSL** (`.wgsl`) — shader stages (`@vertex`, `@fragment`, `@compute`), functions, structs, `@group/@binding` uniforms/textures, consts, aliases, user function calls (with intrinsic filtering), and uniform/binding reads.
 - **Python** (`.py`, `.pyi`) — classes, functions (including `async def` and decorators), methods (with `self.`/`cls.` rewriting to `Class::method`), uppercase constants, docstrings, calls (with builtin filtering), and `import` statements.
+- **C++** (`.cpp`, `.cc`, `.cxx`, `.c++`, `.hpp`, `.hh`, `.hxx`, `.h++`, `.h`, `.ipp`, `.tpp`, `.inl`) — namespaces, classes, structs, unions, enums, templates, functions, methods (including out-of-line `Class::method` and header declarations), type aliases (`using` / `typedef`), `#define` constants/macros, calls (with `this->` rewriting and stdlib noise filtering), and `#include "..."` cross-file links.
 
 Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
-- C/C++, JavaScript/TypeScript, HTML/CSS, Assembly.
+- C, JavaScript/TypeScript, HTML/CSS, Assembly.
 
 ## Benchmarks (v0.3.0)
 
@@ -112,7 +113,7 @@ Run `cairn` as a stdio MCP server exposing 9 tools (`cairn_map`, `cairn_outline`
 
 ```text
 Code navigation: `cairn` is installed globally with a SQLite index stored outside the repo that refreshes automatically on every query (no manual scan needed).
-Before reading large `.rs`, `.wgsl`, or `.py` files, locate symbols and dependencies with:
+Before reading large `.rs`, `.wgsl`, `.py`, or `.cpp`/`.hpp` files, locate symbols and dependencies with:
 - `cairn explore "<query>"` (single-shot context pack: search + exact source + 1-hop callers/callees/includes, strictly line-budgeted)
 - `cairn find <query>` / `cairn outline <file>`
 - `cairn show <file:symbol>` (reads only the symbol's exact lines; prefer `file:symbol` over `#id`)

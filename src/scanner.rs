@@ -150,10 +150,11 @@ fn is_skipped_path(repo_root: &Path, rel_path: &str) -> bool {
         "venv",
         ".mypy_cache",
         ".pytest_cache",
+        "CMakeFiles",
     ];
     let segments: Vec<&str> = rel_path.split('/').collect();
     for (idx, seg) in segments.iter().enumerate() {
-        if ALWAYS_SKIP.contains(seg) {
+        if ALWAYS_SKIP.contains(seg) || seg.starts_with("cmake-build-") {
             return true;
         }
         if *seg == "target" {

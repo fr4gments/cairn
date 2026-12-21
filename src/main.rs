@@ -154,7 +154,7 @@ fn main() -> Result<()> {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
             let lang_filter = match lang {
                 Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, or python)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, or cpp)")
                 })?),
                 None => None,
             };
@@ -200,7 +200,7 @@ fn main() -> Result<()> {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
             let lang_filter = match lang {
                 Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, or python)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, or cpp)")
                 })?),
                 None => None,
             };
@@ -220,7 +220,7 @@ fn main() -> Result<()> {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
             let lang_filter = match lang {
                 Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, or python)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, or cpp)")
                 })?),
                 None => None,
             };

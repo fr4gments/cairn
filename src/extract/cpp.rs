@@ -1,0 +1,1095 @@
+use std::collections::HashSet;
+
+use anyhow::{Context, Result};
+use tree_sitter::{Node, Parser};
+
+use crate::extract::LanguageExtractor;
+use crate::model::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, Language, SymbolKind};
+
+pub struct CppExtractor;
+
+impl LanguageExtractor for CppExtractor {
+    fn language(&self) -> Language {
+        Language::Cpp
+    }
+
+    fn extract(&self, source: &str) -> Result<ExtractedFile> {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .context("failed to load C++ tree-sitter grammar")?;
+
+        let tree = parser
+            .parse(source, None)
+            .context("failed to parse C++ source")?;
+
+        let mut collector = CppCollector {
+            source,
+            file: ExtractedFile::default(),
+            seen_edges: HashSet::new(),
+        };
+        collector.walk_iterative(tree.root_node());
+        Ok(collector.file)
+    }
+}
+
+const MAX_AST_DEPTH: usize = 512;
+
+struct WalkFrame<'tree> {
+    node: Node<'tree>,
+    parent_symbol_index: Option<usize>,
+    scope_prefix: Option<String>,
+    current_class: Option<String>,
+    in_class_body: bool,
+    enclosing_callable_index: Option<usize>,
+    outer_span_node: Option<Node<'tree>>,
+    depth: usize,
+    leading_doc: String,
+}
+
+struct CppCollector<'a> {
+    source: &'a str,
+    file: ExtractedFile,
+    seen_edges: HashSet<(Option<usize>, EdgeKind, String, u32)>,
+}
+
+impl<'a> CppCollector<'a> {
+    /// Iterative AST traversal backed by an explicit heap stack with a strict depth cap
+    /// and O(1) slice-based comment lookup (avoiding O(depth) `prev_sibling()` calls).
+    fn walk_iterative<'tree>(&mut self, root: Node<'tree>) {
+        let mut stack = vec![WalkFrame {
+            node: root,
+            parent_symbol_index: None,
+            scope_prefix: None,
+            current_class: None,
+            in_class_body: false,
+            enclosing_callable_index: None,
+            outer_span_node: None,
+            depth: 0,
+            leading_doc: String::new(),
+        }];
+
+        while let Some(frame) = stack.pop() {
+            let WalkFrame {
+                node,
+                parent_symbol_index,
+                scope_prefix,
+                current_class,
+                in_class_body,
+                enclosing_callable_index,
+                outer_span_node,
+                depth,
+                leading_doc,
+            } = frame;
+
+            if depth > MAX_AST_DEPTH {
+                continue;
+            }
+
+            match node.kind() {
+                "template_declaration" => {
+                    if depth < MAX_AST_DEPTH {
+                        let span_node = outer_span_node.unwrap_or(node);
+                        let mut cursor = node.walk();
+                        let children: Vec<Node<'tree>> = node.named_children(&mut cursor).collect();
+                        for child in children.into_iter().rev() {
+                            if child.kind() == "template_parameter_list" {
+                                continue;
+                            }
+                            stack.push(WalkFrame {
+                                node: child,
+                                parent_symbol_index,
+                                scope_prefix: scope_prefix.clone(),
+                                current_class: current_class.clone(),
+                                in_class_body,
+                                enclosing_callable_index,
+                                outer_span_node: Some(span_node),
+                                depth: depth + 1,
+                                leading_doc: leading_doc.clone(),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                "namespace_definition" => {
+                    let ns_name = node
+                        .child_by_field_name("name")
+                        .and_then(|n| self.node_text(n))
+                        .map(|s| s.trim().trim_start_matches("::").to_string())
+                        .filter(|s| !s.is_empty());
+                    let (new_parent, new_scope) = if let Some(name) = ns_name {
+                        let qualified = join_scope(scope_prefix.as_deref(), &name);
+                        let signature = extract_header_signature(outer_span_node.unwrap_or(node), self.source);
+                        let idx = self.push_symbol(
+                            outer_span_node.unwrap_or(node),
+                            parent_symbol_index,
+                            SymbolKind::Module,
+                            name,
+                            qualified.clone(),
+                            signature,
+                            leading_doc,
+                        );
+                        (Some(idx), Some(qualified))
+                    } else {
+                        (parent_symbol_index, scope_prefix)
+                    };
+                    if depth < MAX_AST_DEPTH
+                        && let Some(body) = node.child_by_field_name("body")
+                    {
+                        self.push_children_with_docs(
+                            &mut stack,
+                            body,
+                            new_parent,
+                            new_scope,
+                            current_class,
+                            false,
+                            enclosing_callable_index,
+                            depth + 1,
+                        );
+                    }
+                    continue;
+                }
+                "class_specifier" | "struct_specifier" | "union_specifier" => {
+                    let Some(body) = node.child_by_field_name("body") else {
+                        // Forward declaration or type reference without definition body.
+                        continue;
+                    };
+                    let Some(name_node) = node.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let Some(raw_name) = self.node_text(name_node) else {
+                        continue;
+                    };
+                    let name = strip_template_args(&raw_name);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let kind = if node.kind() == "class_specifier" {
+                        SymbolKind::Class
+                    } else {
+                        SymbolKind::Struct
+                    };
+                    let span_node = outer_span_node.unwrap_or(node);
+                    let qualified_name = join_scope(scope_prefix.as_deref(), &name);
+                    let signature = extract_header_signature(span_node, self.source);
+                    let idx = self.push_symbol(
+                        span_node,
+                        parent_symbol_index,
+                        kind,
+                        name.clone(),
+                        qualified_name.clone(),
+                        signature,
+                        leading_doc,
+                    );
+                    if depth < MAX_AST_DEPTH {
+                        self.push_children_with_docs(
+                            &mut stack,
+                            body,
+                            Some(idx),
+                            Some(qualified_name.clone()),
+                            Some(qualified_name),
+                            true,
+                            None,
+                            depth + 1,
+                        );
+                    }
+                    continue;
+                }
+                "enum_specifier" => {
+                    if node.child_by_field_name("body").is_none() {
+                        continue;
+                    }
+                    if let Some(name_node) = node.child_by_field_name("name")
+                        && let Some(raw_name) = self.node_text(name_node)
+                    {
+                        let name = raw_name.trim().to_string();
+                        if !name.is_empty() {
+                            let span_node = outer_span_node.unwrap_or(node);
+                            let qualified_name = join_scope(scope_prefix.as_deref(), &name);
+                            let signature = extract_header_signature(span_node, self.source);
+                            self.push_symbol(
+                                span_node,
+                                parent_symbol_index,
+                                SymbolKind::Enum,
+                                name,
+                                qualified_name,
+                                signature,
+                                leading_doc,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                "function_definition" => {
+                    let Some(decl) = node.child_by_field_name("declarator") else {
+                        continue;
+                    };
+                    let Some((name, qualifier)) = extract_declarator_name(decl, self.source) else {
+                        continue;
+                    };
+                    let span_node = outer_span_node.unwrap_or(node);
+                    let signature = extract_header_signature(span_node, self.source);
+
+                    let (kind, qualified_name, body_class) = if let Some(qual) = qualifier {
+                        let clean_qual = strip_template_args(&qual)
+                            .trim_start_matches("::")
+                            .to_string();
+                        let full_qual = if clean_qual.is_empty() {
+                            join_scope(scope_prefix.as_deref(), &name)
+                        } else {
+                            let owner = join_scope(scope_prefix.as_deref(), &clean_qual);
+                            format!("{owner}::{name}")
+                        };
+                        let owner_class = if clean_qual.is_empty() {
+                            current_class.clone()
+                        } else {
+                            Some(join_scope(scope_prefix.as_deref(), &clean_qual))
+                        };
+                        (SymbolKind::Method, full_qual, owner_class)
+                    } else if in_class_body && enclosing_callable_index.is_none() {
+                        let owner = current_class
+                            .as_deref()
+                            .or(scope_prefix.as_deref())
+                            .unwrap_or("");
+                        let full_qual = if owner.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{owner}::{name}")
+                        };
+                        (SymbolKind::Method, full_qual, current_class.clone())
+                    } else {
+                        (
+                            SymbolKind::Function,
+                            join_scope(scope_prefix.as_deref(), &name),
+                            current_class.clone(),
+                        )
+                    };
+
+                    let idx = self.push_symbol(
+                        span_node,
+                        parent_symbol_index,
+                        kind,
+                        name,
+                        qualified_name,
+                        signature,
+                        leading_doc,
+                    );
+
+                    if depth < MAX_AST_DEPTH {
+                        // Push body first so member initializer lists run before it in LIFO order.
+                        if let Some(body) = node.child_by_field_name("body") {
+                            stack.push(WalkFrame {
+                                node: body,
+                                parent_symbol_index: Some(idx),
+                                scope_prefix: scope_prefix.clone(),
+                                current_class: body_class.clone(),
+                                in_class_body: false,
+                                enclosing_callable_index: Some(idx),
+                                outer_span_node: None,
+                                depth: depth + 1,
+                                leading_doc: String::new(),
+                            });
+                        }
+                        let mut cursor = node.walk();
+                        for child in node.named_children(&mut cursor) {
+                            if child.kind() == "field_initializer_list" {
+                                stack.push(WalkFrame {
+                                    node: child,
+                                    parent_symbol_index: Some(idx),
+                                    scope_prefix: scope_prefix.clone(),
+                                    current_class: body_class.clone(),
+                                    in_class_body: false,
+                                    enclosing_callable_index: Some(idx),
+                                    outer_span_node: None,
+                                    depth: depth + 1,
+                                    leading_doc: String::new(),
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                "field_declaration" => {
+                    if in_class_body
+                        && enclosing_callable_index.is_none()
+                        && let Some(decl) = node.child_by_field_name("declarator")
+                        && has_function_declarator(decl)
+                        && let Some((name, _)) = extract_declarator_name(decl, self.source)
+                    {
+                        let span_node = outer_span_node.unwrap_or(node);
+                        let owner = current_class
+                            .as_deref()
+                            .or(scope_prefix.as_deref())
+                            .unwrap_or("");
+                        let qualified_name = if owner.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{owner}::{name}")
+                        };
+                        let signature = collapse_truncate(self.node_raw(span_node), 160);
+                        self.push_symbol(
+                            span_node,
+                            parent_symbol_index,
+                            SymbolKind::Method,
+                            name,
+                            qualified_name,
+                            signature,
+                            leading_doc,
+                        );
+                        continue;
+                    }
+                    // Also handle nested class/struct/enum definitions inside fields.
+                }
+                "declaration" => {
+                    if enclosing_callable_index.is_none()
+                        && let Some(decl) = node.child_by_field_name("declarator")
+                        && has_function_declarator(decl)
+                        && let Some((name, qualifier)) = extract_declarator_name(decl, self.source)
+                    {
+                        let span_node = outer_span_node.unwrap_or(node);
+                        let (kind, qualified_name) = if let Some(qual) = qualifier {
+                            let clean_qual = strip_template_args(&qual)
+                                .trim_start_matches("::")
+                                .to_string();
+                            let owner = join_scope(scope_prefix.as_deref(), &clean_qual);
+                            (SymbolKind::Method, format!("{owner}::{name}"))
+                        } else if in_class_body {
+                            let owner = current_class
+                                .as_deref()
+                                .or(scope_prefix.as_deref())
+                                .unwrap_or("");
+                            let qn = if owner.is_empty() {
+                                name.clone()
+                            } else {
+                                format!("{owner}::{name}")
+                            };
+                            (SymbolKind::Method, qn)
+                        } else {
+                            (
+                                SymbolKind::Function,
+                                join_scope(scope_prefix.as_deref(), &name),
+                            )
+                        };
+                        let signature = collapse_truncate(self.node_raw(span_node), 160);
+                        self.push_symbol(
+                            span_node,
+                            parent_symbol_index,
+                            kind,
+                            name,
+                            qualified_name,
+                            signature,
+                            leading_doc,
+                        );
+                        continue;
+                    }
+                }
+                "alias_declaration" => {
+                    if let Some(name_node) = node.child_by_field_name("name")
+                        && let Some(name) = self.node_text(name_node)
+                    {
+                        let span_node = outer_span_node.unwrap_or(node);
+                        let qualified_name = join_scope(scope_prefix.as_deref(), &name);
+                        let signature = collapse_truncate(self.node_raw(span_node), 160);
+                        self.push_symbol(
+                            span_node,
+                            parent_symbol_index,
+                            SymbolKind::TypeAlias,
+                            name,
+                            qualified_name,
+                            signature,
+                            leading_doc,
+                        );
+                    }
+                    continue;
+                }
+                "type_definition" => {
+                    if let Some(decl) = node.child_by_field_name("declarator")
+                        && let Some((name, _)) = extract_declarator_name(decl, self.source)
+                    {
+                        let span_node = outer_span_node.unwrap_or(node);
+                        let qualified_name = join_scope(scope_prefix.as_deref(), &name);
+                        let signature = collapse_truncate(self.node_raw(span_node), 160);
+                        self.push_symbol(
+                            span_node,
+                            parent_symbol_index,
+                            SymbolKind::TypeAlias,
+                            name,
+                            qualified_name,
+                            signature,
+                            leading_doc,
+                        );
+                    }
+                    continue;
+                }
+                "preproc_def" => {
+                    if let Some(name_node) = node.child_by_field_name("name")
+                        && let Some(name) = self.node_text(name_node)
+                    {
+                        let signature = collapse_truncate(self.node_raw(node), 160);
+                        self.push_symbol(
+                            node,
+                            parent_symbol_index,
+                            SymbolKind::Const,
+                            name.clone(),
+                            name,
+                            signature,
+                            leading_doc,
+                        );
+                    }
+                    continue;
+                }
+                "preproc_function_def" => {
+                    if let Some(name_node) = node.child_by_field_name("name")
+                        && let Some(name) = self.node_text(name_node)
+                    {
+                        let signature = collapse_truncate(self.node_raw(node), 160);
+                        self.push_symbol(
+                            node,
+                            parent_symbol_index,
+                            SymbolKind::Macro,
+                            name.clone(),
+                            name,
+                            signature,
+                            leading_doc,
+                        );
+                    }
+                    continue;
+                }
+                "preproc_include" => {
+                    if let Some(path_node) = node.child_by_field_name("path")
+                        && let Some(raw) = self.node_text(path_node)
+                    {
+                        let line = node.start_position().row as u32 + 1;
+                        if path_node.kind() == "string_literal" {
+                            let target = raw.trim().trim_matches('"').to_string();
+                            if !target.is_empty() {
+                                self.push_edge(
+                                    enclosing_callable_index,
+                                    target,
+                                    EdgeKind::IncludesFile,
+                                    line,
+                                );
+                            }
+                        } else if path_node.kind() == "system_lib_string" {
+                            let target = raw
+                                .trim()
+                                .trim_start_matches('<')
+                                .trim_end_matches('>')
+                                .to_string();
+                            if !target.is_empty() {
+                                self.push_edge(
+                                    enclosing_callable_index,
+                                    target,
+                                    EdgeKind::Imports,
+                                    line,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                "call_expression" => {
+                    if let Some(callee) = node.child_by_field_name("function")
+                        && let Some(target) =
+                            extract_callee_name(callee, current_class.as_deref(), self.source)
+                        && !is_stdlib_noise(&target)
+                    {
+                        let line = node.start_position().row as u32 + 1;
+                        self.push_edge(enclosing_callable_index, target, EdgeKind::Calls, line);
+                    }
+                    // Always continue walking children so nested/chained calls are extracted.
+                }
+                "else_clause" => {
+                    // Do not increment depth on `else if` chains so long chains never drop calls.
+                    let mut cursor = node.walk();
+                    let children: Vec<Node<'tree>> = node.named_children(&mut cursor).collect();
+                    for child in children.into_iter().rev() {
+                        let next_depth = if child.kind() == "if_statement" {
+                            depth
+                        } else {
+                            depth + 1
+                        };
+                        if next_depth <= MAX_AST_DEPTH {
+                            stack.push(WalkFrame {
+                                node: child,
+                                parent_symbol_index,
+                                scope_prefix: scope_prefix.clone(),
+                                current_class: current_class.clone(),
+                                in_class_body,
+                                enclosing_callable_index,
+                                outer_span_node: None,
+                                depth: next_depth,
+                                leading_doc: String::new(),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                "access_specifier" | "comment" => continue,
+                "field_declaration_list" | "translation_unit" | "compound_statement"
+                | "declaration_list" => {
+                    if depth < MAX_AST_DEPTH {
+                        self.push_children_with_docs(
+                            &mut stack,
+                            node,
+                            parent_symbol_index,
+                            scope_prefix,
+                            current_class,
+                            in_class_body,
+                            enclosing_callable_index,
+                            depth + 1,
+                        );
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
+            if depth < MAX_AST_DEPTH {
+                let mut cursor = node.walk();
+                let children: Vec<Node<'tree>> = node.named_children(&mut cursor).collect();
+                for child in children.into_iter().rev() {
+                    stack.push(WalkFrame {
+                        node: child,
+                        parent_symbol_index,
+                        scope_prefix: scope_prefix.clone(),
+                        current_class: current_class.clone(),
+                        in_class_body,
+                        enclosing_callable_index,
+                        outer_span_node: None,
+                        depth: depth + 1,
+                        leading_doc: String::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_children_with_docs<'tree>(
+        &self,
+        stack: &mut Vec<WalkFrame<'tree>>,
+        container: Node<'tree>,
+        parent_symbol_index: Option<usize>,
+        scope_prefix: Option<String>,
+        current_class: Option<String>,
+        in_class_body: bool,
+        enclosing_callable_index: Option<usize>,
+        next_depth: usize,
+    ) {
+        let mut cursor = container.walk();
+        let children: Vec<Node<'tree>> = container.named_children(&mut cursor).collect();
+        let mut docs: Vec<String> = Vec::with_capacity(children.len());
+        let mut doc_acc: Vec<String> = Vec::new();
+        let mut prev_end_row: Option<usize> = None;
+
+        for child in &children {
+            if child.kind() == "comment" {
+                let start_row = child.start_position().row;
+                if let Some(end_r) = prev_end_row
+                    && start_row > end_r + 1
+                {
+                    doc_acc.clear();
+                }
+                let txt = clean_comment(self.node_raw(*child));
+                if !txt.is_empty() {
+                    doc_acc.push(txt);
+                }
+                prev_end_row = Some(child.end_position().row);
+                docs.push(String::new());
+            } else {
+                let start_row = child.start_position().row;
+                let doc = if let Some(end_r) = prev_end_row
+                    && start_row <= end_r + 1
+                {
+                    collapse_truncate(&doc_acc.join(" "), 240)
+                } else {
+                    String::new()
+                };
+                doc_acc.clear();
+                prev_end_row = None;
+                docs.push(doc);
+            }
+        }
+
+        for (child, doc) in children.into_iter().zip(docs).rev() {
+            if child.kind() == "comment" {
+                continue;
+            }
+            stack.push(WalkFrame {
+                node: child,
+                parent_symbol_index,
+                scope_prefix: scope_prefix.clone(),
+                current_class: current_class.clone(),
+                in_class_body,
+                enclosing_callable_index,
+                outer_span_node: None,
+                depth: next_depth,
+                leading_doc: doc,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_symbol(
+        &mut self,
+        node: Node<'_>,
+        parent_index: Option<usize>,
+        kind: SymbolKind,
+        name: String,
+        qualified_name: String,
+        signature: String,
+        doc: String,
+    ) -> usize {
+        let idx = self.file.symbols.len();
+        self.file.symbols.push(ExtractedSymbol {
+            parent_index,
+            kind,
+            name,
+            qualified_name,
+            signature,
+            doc,
+            start_line: node.start_position().row as u32 + 1,
+            end_line: node.end_position().row as u32 + 1,
+        });
+        idx
+    }
+
+    fn push_edge(&mut self, src: Option<usize>, dst_name: String, kind: EdgeKind, line: u32) {
+        if self.seen_edges.insert((src, kind, dst_name.clone(), line)) {
+            self.file.edges.push(ExtractedEdge {
+                src_symbol_index: src,
+                dst_name,
+                kind,
+                line,
+            });
+        }
+    }
+
+    fn node_raw(&self, node: Node<'_>) -> &'a str {
+        node.utf8_text(self.source.as_bytes()).unwrap_or("")
+    }
+
+    fn node_text(&self, node: Node<'_>) -> Option<String> {
+        let s = node.utf8_text(self.source.as_bytes()).ok()?.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    }
+}
+
+fn join_scope(prefix: Option<&str>, name: &str) -> String {
+    match prefix {
+        Some(p) if !p.is_empty() => format!("{p}::{name}"),
+        _ => name.to_string(),
+    }
+}
+
+fn has_function_declarator(mut node: Node<'_>) -> bool {
+    for _ in 0..32 {
+        match node.kind() {
+            "function_declarator" => return true,
+            "pointer_declarator"
+            | "reference_declarator"
+            | "parenthesized_declarator"
+            | "attributed_declarator" => {
+                if let Some(inner) = node.child_by_field_name("declarator") {
+                    node = inner;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Iteratively unwraps C++ declarators returning `(base_name, optional_qualifier)`.
+fn extract_declarator_name(mut node: Node<'_>, source: &str) -> Option<(String, Option<String>)> {
+    for _ in 0..32 {
+        match node.kind() {
+            "function_declarator"
+            | "pointer_declarator"
+            | "reference_declarator"
+            | "parenthesized_declarator"
+            | "attributed_declarator"
+            | "array_declarator" => {
+                node = node.child_by_field_name("declarator")?;
+            }
+            "qualified_identifier" => {
+                let name_node = node.child_by_field_name("name")?;
+                let scope_node = node.child_by_field_name("scope");
+                let scope = scope_node
+                    .and_then(|s| s.utf8_text(source.as_bytes()).ok())
+                    .map(|s| s.trim().trim_start_matches("::").trim_end_matches("::").to_string())
+                    .filter(|s| !s.is_empty());
+                let raw_name = name_node.utf8_text(source.as_bytes()).ok()?.trim();
+                let clean_name = if name_node.kind() == "template_function" {
+                    name_node
+                        .child_by_field_name("name")
+                        .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+                        .unwrap_or(raw_name)
+                        .trim()
+                        .to_string()
+                } else {
+                    strip_template_args(raw_name)
+                };
+                if clean_name.is_empty() {
+                    return None;
+                }
+                return Some((clean_name, scope));
+            }
+            "template_function" => {
+                let name = node
+                    .child_by_field_name("name")?
+                    .utf8_text(source.as_bytes())
+                    .ok()?
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                return Some((name, None));
+            }
+            "identifier" | "field_identifier" | "type_identifier" | "destructor_name"
+            | "operator_name" => {
+                let name = node.utf8_text(source.as_bytes()).ok()?.trim().to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                return Some((name, None));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn extract_callee_name(
+    callee: Node<'_>,
+    current_class: Option<&str>,
+    source: &str,
+) -> Option<String> {
+    let bytes = source.as_bytes();
+    match callee.kind() {
+        "identifier" => {
+            let s = callee.utf8_text(bytes).ok()?.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        }
+        "template_function" => {
+            let name = callee.child_by_field_name("name")?;
+            let s = name.utf8_text(bytes).ok()?.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        }
+        "qualified_identifier" => {
+            let raw = callee.utf8_text(bytes).ok()?.trim();
+            let stripped = raw.trim_start_matches("::");
+            let clean = strip_template_args(stripped);
+            (!clean.is_empty()).then_some(clean)
+        }
+        "field_expression" => {
+            let field = callee.child_by_field_name("field")?;
+            let field_txt = if field.kind() == "template_method" {
+                field
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(bytes).ok())
+                    .unwrap_or("")
+                    .trim()
+            } else {
+                field.utf8_text(bytes).ok()?.trim()
+            };
+            if field_txt.is_empty() {
+                return None;
+            }
+            let arg_txt = callee
+                .child_by_field_name("argument")
+                .and_then(|a| a.utf8_text(bytes).ok())
+                .map(str::trim);
+            if arg_txt == Some("this")
+                && let Some(cls) = current_class
+            {
+                let short_cls = cls.rsplit("::").next().unwrap_or(cls);
+                return Some(format!("{short_cls}::{field_txt}"));
+            }
+            Some(field_txt.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn strip_template_args(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            c if depth == 0 && !c.is_whitespace() => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_stdlib_noise(name: &str) -> bool {
+    if name.starts_with("std::") {
+        return true;
+    }
+    matches!(
+        name,
+        "printf"
+            | "fprintf"
+            | "sprintf"
+            | "snprintf"
+            | "malloc"
+            | "calloc"
+            | "realloc"
+            | "free"
+            | "memcpy"
+            | "memmove"
+            | "memset"
+            | "memcmp"
+            | "strlen"
+            | "strcmp"
+            | "strncmp"
+            | "strcpy"
+            | "strncpy"
+            | "assert"
+            | "static_assert"
+            | "exit"
+            | "abort"
+    )
+}
+
+fn extract_header_signature(node: Node<'_>, source: &str) -> String {
+    let raw = node.utf8_text(source.as_bytes()).unwrap_or("");
+    let header = raw.split('{').next().unwrap_or(raw);
+    collapse_truncate(header, 160)
+}
+
+fn clean_comment(raw: &str) -> String {
+    raw.lines()
+        .map(|l| {
+            let t = l.trim();
+            t.strip_prefix("///")
+                .or_else(|| t.strip_prefix("//!"))
+                .or_else(|| t.strip_prefix("//"))
+                .or_else(|| t.strip_prefix("/**"))
+                .or_else(|| t.strip_prefix("/*"))
+                .or_else(|| t.strip_prefix('*'))
+                .unwrap_or(t)
+                .trim_end_matches("*/")
+                .trim()
+        })
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn collapse_truncate(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut last_was_ws = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !last_was_ws && count < max_chars {
+                out.push(' ');
+                count += 1;
+            }
+            last_was_ws = true;
+        } else {
+            if count >= max_chars {
+                out.push_str("...");
+                return out;
+            }
+            out.push(ch);
+            count += 1;
+            last_was_ws = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use crate::query;
+    use crate::scanner;
+
+    #[test]
+    fn extracts_classes_namespaces_templates_methods_calls_and_includes() {
+        let src = r#"
+#include <vector>
+#include "math.hpp"
+
+#define MAX_ITER 64
+#define CLAMP(x, lo, hi) ((x) < (lo) ? (lo) : ((x) > (hi) ? (hi) : (x)))
+
+using Scalar = float;
+typedef unsigned int u32;
+
+namespace engine::math {
+
+/// 3D vector type.
+struct Vec3 {
+    Scalar x, y, z;
+    Scalar length() const;
+    Vec3 normalized() const {
+        return scale(this->length());
+    }
+};
+
+enum class Mode {
+    Fast,
+    Accurate,
+};
+
+template <typename T>
+T clamp_val(T v) {
+    return helper(v);
+}
+
+class Solver {
+public:
+    Solver() : count_(make_seed()) {}
+    ~Solver();
+
+    void step() {
+        auto v = std::move(count_);
+        printf("%d\n", v);
+        this->helper();
+        Vec3::dot(a, b);
+        outer(inner());
+    }
+
+    void helper();
+};
+
+Vec3 Vec3::normalize() {
+    return make_vec(1.0f);
+}
+
+} // namespace engine::math
+"#;
+
+        let ex = CppExtractor.extract(src).unwrap();
+        let has_sym = |kind: SymbolKind, qname: &str| {
+            ex.symbols
+                .iter()
+                .any(|s| s.kind == kind && s.qualified_name == qname)
+        };
+        let has_edge = |kind: EdgeKind, dst: &str| {
+            ex.edges
+                .iter()
+                .any(|e| e.kind == kind && e.dst_name == dst)
+        };
+
+        assert!(has_sym(SymbolKind::Const, "MAX_ITER"));
+        assert!(has_sym(SymbolKind::Macro, "CLAMP"));
+        assert!(has_sym(SymbolKind::TypeAlias, "Scalar"));
+        assert!(has_sym(SymbolKind::TypeAlias, "u32"));
+        assert!(has_sym(SymbolKind::Module, "engine::math"));
+        assert!(has_sym(SymbolKind::Struct, "engine::math::Vec3"));
+        assert!(has_sym(SymbolKind::Enum, "engine::math::Mode"));
+        assert!(has_sym(SymbolKind::Function, "engine::math::clamp_val"));
+        assert!(has_sym(SymbolKind::Class, "engine::math::Solver"));
+        assert!(has_sym(SymbolKind::Method, "engine::math::Vec3::length"));
+        assert!(has_sym(SymbolKind::Method, "engine::math::Vec3::normalized"));
+        assert!(has_sym(SymbolKind::Method, "engine::math::Vec3::normalize"));
+        assert!(has_sym(SymbolKind::Method, "engine::math::Solver::Solver"));
+        assert!(has_sym(SymbolKind::Method, "engine::math::Solver::~Solver"));
+        assert!(has_sym(SymbolKind::Method, "engine::math::Solver::step"));
+        assert!(has_sym(SymbolKind::Method, "engine::math::Solver::helper"));
+
+        let vec3 = ex
+            .symbols
+            .iter()
+            .find(|s| s.qualified_name == "engine::math::Vec3")
+            .unwrap();
+        assert!(vec3.doc.contains("3D vector type."));
+
+        assert!(has_edge(EdgeKind::IncludesFile, "math.hpp"));
+        assert!(has_edge(EdgeKind::Imports, "vector"));
+        assert!(has_edge(EdgeKind::Calls, "make_seed"));
+        assert!(has_edge(EdgeKind::Calls, "Solver::helper"));
+        assert!(has_edge(EdgeKind::Calls, "Vec3::dot"));
+        assert!(has_edge(EdgeKind::Calls, "outer"));
+        assert!(has_edge(EdgeKind::Calls, "inner"));
+        assert!(has_edge(EdgeKind::Calls, "Vec3::length"));
+        assert!(has_edge(EdgeKind::Calls, "make_vec"));
+        assert!(!has_edge(EdgeKind::Calls, "std::move"));
+        assert!(!has_edge(EdgeKind::Calls, "printf"));
+    }
+
+    #[test]
+    fn handles_utf8_comments_and_truncation_safely() {
+        let src = format!(
+            "// Commentaire étoilé avec accents éàü\nvoid greet_{}() {{}}\n",
+            "é".repeat(220)
+        );
+        let ex = CppExtractor.extract(&src).unwrap();
+        assert_eq!(ex.symbols.len(), 1);
+        assert!(ex.symbols[0].doc.contains("étoilé"));
+        assert!(ex.symbols[0].signature.ends_with("..."));
+    }
+
+    #[test]
+    fn handles_deeply_nested_parens_without_stack_overflow() {
+        let open = "(".repeat(8_000);
+        let close = ")".repeat(8_000);
+        let src = format!("int deep() {{ return {open}1{close}; }}\n");
+        let ex = CppExtractor.extract(&src).unwrap();
+        assert!(ex.symbols.iter().any(|s| s.name == "deep"));
+    }
+
+    #[test]
+    fn preserves_calls_in_long_else_if_chain() {
+        let mut src = String::from("void chain(int x) {\n    if (x == 0) { first(); }\n");
+        for i in 1..300 {
+            src.push_str(&format!("    else if (x == {i}) {{ mid(); }}\n"));
+        }
+        src.push_str("    else { final_call(); }\n}\n");
+        let ex = CppExtractor.extract(&src).unwrap();
+        assert!(ex.edges.iter().any(|e| e.dst_name == "final_call"));
+    }
+
+    #[test]
+    fn cross_file_cpp_include_and_call_resolution() {
+        let dir = std::env::temp_dir().join(format!("cairn-cpp-xfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("include")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        std::fs::write(
+            dir.join("include/math.hpp"),
+            "int compute_energy(int x) {\n    return x * 2;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/main.cpp"),
+            "#include \"../include/math.hpp\"\n\nint main() {\n    return compute_energy(21);\n}\n",
+        )
+        .unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        scanner::scan_repo(&dir, &mut db, true).unwrap();
+
+        let callers = query::cmd_callers(&db, "math.hpp:compute_energy", 1, 10).unwrap();
+        assert!(callers.contains("src/main.cpp"), "missing caller: {callers}");
+        assert!(callers.contains("Included by:"), "missing include link: {callers}");
+
+        let explore = query::cmd_explore(&db, &dir, "compute_energy", Some(Language::Cpp), 3, 60).unwrap();
+        assert!(explore.contains("int compute_energy"), "{explore}");
+        assert!(explore.contains("Included by (1):"), "{explore}");
+        assert!(explore.contains("src/main.cpp"), "{explore}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
