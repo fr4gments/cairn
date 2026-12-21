@@ -5,9 +5,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use ignore::WalkBuilder;
 
-use crate::db::Database;
+use crate::db::{Database, PendingFileUpdate};
 use crate::extract::extract_file;
-use crate::model::{Language, ScanReport};
+use crate::model::{ExtractedFile, Language, ScanReport};
+
+/// Maximum source file size parsed by tree-sitter (2 MiB).
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<ScanReport> {
     let start = Instant::now();
@@ -17,8 +20,8 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
 
     let existing = db.get_all_files()?;
     let mut seen: HashSet<String> = HashSet::new();
+    let mut updates: Vec<PendingFileUpdate> = Vec::new();
     let mut files_scanned = 0usize;
-    let mut files_reindexed = 0usize;
 
     let walker = WalkBuilder::new(&root)
         .hidden(true)
@@ -49,7 +52,7 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
             .collect::<Vec<_>>()
             .join("/");
 
-        if is_skipped_path(&rel_str) {
+        if is_skipped_path(&root, &rel_str) {
             continue;
         }
 
@@ -75,38 +78,56 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
             continue;
         }
 
-        let Ok(source) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let line_count = source.lines().count() as u32;
-        let extracted = match extract_file(lang, &source) {
-            Ok(ex) => ex,
-            Err(err) => {
-                eprintln!("cairn: warning: failed to parse {rel_str}: {err}");
-                continue;
+        // Parse outside the write transaction; record empty metadata on oversized,
+        // non-UTF-8, or unparseable files so stale symbols are cleared and we don't
+        // retry them on every query.
+        let (line_count, extracted) = if meta.len() > MAX_FILE_BYTES {
+            eprintln!("cairn: warning: skipping oversized file ({} bytes): {rel_str}", meta.len());
+            (0, ExtractedFile::default())
+        } else {
+            match std::fs::read_to_string(path) {
+                Ok(source) => {
+                    let lc = source.lines().count() as u32;
+                    match extract_file(lang, &source) {
+                        Ok(ex) => (lc, ex),
+                        Err(err) => {
+                            eprintln!("cairn: warning: failed to parse {rel_str}: {err}");
+                            (0, ExtractedFile::default())
+                        }
+                    }
+                }
+                Err(_) => {
+                    eprintln!("cairn: warning: skipping unreadable/non-UTF-8 file: {rel_str}");
+                    (0, ExtractedFile::default())
+                }
             }
         };
 
-        db.replace_file_data(&rel_str, lang, mtime_ns, size_bytes, line_count, &extracted)?;
-        files_reindexed += 1;
+        updates.push(PendingFileUpdate {
+            path: rel_str,
+            lang,
+            mtime_ns,
+            size_bytes,
+            line_count,
+            extracted,
+        });
     }
 
-    let mut files_removed = 0usize;
-    for old_path in existing.keys() {
-        if !seen.contains(old_path) {
-            db.remove_file(old_path)?;
-            files_removed += 1;
-        }
-    }
+    let removed: Vec<String> = existing
+        .keys()
+        .filter(|old_path| !seen.contains(*old_path))
+        .cloned()
+        .collect();
+
+    let files_reindexed = updates.len();
+    let files_removed = removed.len();
 
     if files_reindexed > 0 || files_removed > 0 {
-        db.resolve_edges()?;
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        db.set_meta("last_scan_unix", &now_unix.to_string())?;
-        db.set_meta("repo_root", &root.display().to_string())?;
+        db.apply_scan_batch(&updates, &removed, &root.display().to_string(), now_unix)?;
     }
 
     let (total_files, total_symbols, total_edges) = db.totals()?;
@@ -121,35 +142,85 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
     })
 }
 
-fn is_skipped_path(rel_path: &str) -> bool {
-    const SKIP_DIRS: &[&str] = &[
+fn is_skipped_path(repo_root: &Path, rel_path: &str) -> bool {
+    const ALWAYS_SKIP: &[&str] = &[
         ".cairn",
-        "target",
         "__pycache__",
         ".venv",
         "venv",
         ".mypy_cache",
         ".pytest_cache",
     ];
-    rel_path.split('/').any(|seg| SKIP_DIRS.contains(&seg))
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        if ALWAYS_SKIP.contains(seg) {
+            return true;
+        }
+        if *seg == "target" {
+            // Skip Cargo build directories (repo root `target/` or sibling to a `Cargo.toml`),
+            // but keep legitimate source modules like `src/target/mod.rs`.
+            if idx == 0 {
+                return true;
+            }
+            let parent = segments[..idx].join("/");
+            if repo_root.join(parent).join("Cargo.toml").is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_skipped_path;
+    use super::*;
 
     #[test]
     fn skipped_paths() {
-        assert!(is_skipped_path(".cairn/index.db"));
-        assert!(is_skipped_path("sub/.cairn/index.db"));
-        assert!(is_skipped_path("target/debug/cairn"));
-        assert!(is_skipped_path("crates/a/target/release/lib.rs"));
-        assert!(is_skipped_path("pkg/__pycache__/mod.py"));
-        assert!(is_skipped_path(".venv/lib/python3.12/site.py"));
-        assert!(is_skipped_path("app/venv/bin/activate.py"));
-        assert!(is_skipped_path(".pytest_cache/v/cache.py"));
-        assert!(!is_skipped_path("src/main.rs"));
-        assert!(!is_skipped_path("shaders/peint.wgsl"));
-        assert!(!is_skipped_path("scripts/train.py"));
+        let dir = std::env::temp_dir().join(format!("cairn-scan-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crates/a")).unwrap();
+        std::fs::write(dir.join("crates/a/Cargo.toml"), "[package]\nname='a'\n").unwrap();
+
+        assert!(is_skipped_path(&dir, ".cairn/index.db"));
+        assert!(is_skipped_path(&dir, "sub/.cairn/index.db"));
+        assert!(is_skipped_path(&dir, "target/debug/cairn"));
+        assert!(is_skipped_path(&dir, "crates/a/target/release/lib.rs"));
+        assert!(is_skipped_path(&dir, "pkg/__pycache__/mod.py"));
+        assert!(is_skipped_path(&dir, ".venv/lib/python3.12/site.py"));
+        assert!(is_skipped_path(&dir, "app/venv/bin/activate.py"));
+        assert!(is_skipped_path(&dir, ".pytest_cache/v/cache.py"));
+        assert!(!is_skipped_path(&dir, "src/target/mod.rs"));
+        assert!(!is_skipped_path(&dir, "src/main.rs"));
+        assert!(!is_skipped_path(&dir, "shaders/peint.wgsl"));
+        assert!(!is_skipped_path(&dir, "scripts/train.py"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_utf8_file_clears_stale_symbols_and_caches_mtime() {
+        let dir = std::env::temp_dir().join(format!("cairn-scan-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("sample.rs");
+        std::fs::write(&file_path, "fn old_fn() {}\n").unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        let r1 = scan_repo(&dir, &mut db, false).unwrap();
+        assert_eq!(r1.files_reindexed, 1);
+        assert_eq!(r1.total_symbols, 1);
+
+        // Overwrite with invalid UTF-8 bytes and ensure size changes.
+        std::fs::write(&file_path, b"\xff\xfe\xfd\x00invalid_utf8_bytes").unwrap();
+        let r2 = scan_repo(&dir, &mut db, false).unwrap();
+        assert_eq!(r2.files_reindexed, 1);
+        assert_eq!(r2.total_symbols, 0);
+
+        // Next warm scan must NOT re-attempt the failed file.
+        let r3 = scan_repo(&dir, &mut db, false).unwrap();
+        assert_eq!(r3.files_reindexed, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
