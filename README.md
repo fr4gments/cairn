@@ -2,7 +2,7 @@
 
 Lightweight SQLite code-graph and symbol index for AI coding agents (**CLI + MCP**).
 
-Instead of burning thousands of tokens reading entire 1,000+ line source files just to locate a function or trace callers, `cairn` indexes a repository into a single local SQLite file (`.cairn/index.db`) using **tree-sitter + FTS5 + a call/include graph**, and serves compact, token-efficient answers to agents and developers.
+Instead of burning thousands of tokens reading entire 1,000+ line source files just to locate a function or trace callers, `cairn` indexes a repository into a local SQLite database stored **outside** the repository (`$XDG_CACHE_HOME/cairn/<hash>.db`, fallback `~/.cache/cairn/<hash>.db`, mode `0600`) using **tree-sitter + FTS5 + a call/include graph**, and serves compact, token-efficient answers to agents and developers.
 
 - **Single fast Rust binary** — no daemons, no LSP servers, no Python/Node runtime required.
 - **Incremental auto-refresh** — checks `(mtime, size)` in a few milliseconds before each query so the index never goes stale.
@@ -26,12 +26,12 @@ cargo build --release
 cp target/release/cairn ~/.local/bin/cairn
 ```
 
-> Make sure `.cairn/` is ignored in your target repo (either in `.gitignore` or locally in `.git/info/exclude`).
+> The index is stored outside the repository in `$XDG_CACHE_HOME/cairn/<hash>.db` (mode `0600`), so no `.gitignore` changes are needed and untrusted cloned repositories cannot plant or tamper with the database.
 
 ## CLI Quickstart
 
 ```bash
-# Initial scan (creates <repo>/.cairn/index.db)
+# Initial scan (creates $XDG_CACHE_HOME/cairn/<hash>.db)
 cairn --repo /path/to/repo scan
 
 # Repo overview: languages, top directories, entry points
@@ -63,14 +63,14 @@ All query commands automatically refresh changed files before running (pass `--n
 
 The index updates **automatically on every query** (both CLI commands and MCP tool calls) — it does **not** depend on Git commits or manual rescans.
 
-Before executing a query, `cairn` compares each file's `(mtime, size)` against `.cairn/index.db` in a few milliseconds and only re-indexes added, modified, or deleted files. Cross-file edges are re-resolved only when at least one file changed.
+Before executing a query, `cairn` compares each file's `(mtime, size)` against its SQLite cache in a few milliseconds and only re-indexes added, modified, or deleted files. Each scan runs inside a single atomic `IMMEDIATE` transaction so concurrent callers stay safe and interrupted scans never leave broken edges.
 
 - `cairn scan --force` — rebuild the entire index from scratch.
 - `--no-refresh` — skip the automatic check for a query.
 
 ### Global flags
 - `--repo <PATH>` — repository root (default: `.`)
-- `--db <PATH>` — custom SQLite path (default: `<repo>/.cairn/index.db`)
+- `--db <PATH>` — custom SQLite path (default: `$XDG_CACHE_HOME/cairn/<hash>.db`)
 - `--no-refresh` — skip incremental refresh before queries
 
 ## MCP Server Setup
@@ -91,7 +91,7 @@ Run `cairn` as a stdio MCP server exposing 7 tools (`cairn_map`, `cairn_outline`
 ## Prompt Snippet for AI Agents (`AGENTS.md` / `CLAUDE.md`)
 
 ```text
-Code navigation: `cairn` is installed globally with a SQLite index in `.cairn/index.db` that refreshes automatically on every query (no manual scan needed).
+Code navigation: `cairn` is installed globally with a SQLite index stored outside the repo that refreshes automatically on every query (no manual scan needed).
 Before reading large `.rs`, `.wgsl`, or `.py` files, locate symbols and dependencies with:
 - `cairn find <query>` / `cairn outline <file>`
 - `cairn show <file:symbol>` (reads only the symbol's exact lines; prefer `file:symbol` over `#id`)
