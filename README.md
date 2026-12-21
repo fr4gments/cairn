@@ -19,6 +19,17 @@ Supported languages:
 Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
 - C/C++, JavaScript/TypeScript, HTML/CSS, Assembly.
 
+## Benchmarks (v0.2.0)
+
+Single native release binary: **8.3 MB** (no runtime, no background daemon).
+
+Measured on Linux x86-64 (release build, median of 3 runs for incremental updates, warm checks, and queries):
+
+| Workload | Cold scan | Single-file edit (incremental) | Warm no-change check | Query (`find` / `callers` / `impact`) | Index size |
+|---|---:|---:|---:|---:|---:|
+| **4,000 Rust files** (40,000 call edges) | **591 ms** | **16.9 ms** | **16.1 ms** | **2.2 – 3.4 ms** | **6.1 MB** |
+| **303 mixed files** (226 Rust, 66 WGSL, 11 Python — 6,857 symbols, 35,865 edges) | **901 ms** | **17.9 ms** | **4 ms** | — | **7.6 MB** |
+
 ## Install
 
 ```bash
