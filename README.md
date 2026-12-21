@@ -9,7 +9,7 @@ Instead of burning thousands of tokens reading entire 1,000+ line source files j
 - **Cross-file Rust ↔ WGSL linking** — resolves `include_str!`, `include_bytes!`, `include!` (including nested calls inside `concat!(...)`) and links WGSL calls across concatenated shader modules.
 - **Dual interface** — compact plain-text CLI and stdio JSON-RPC 2.0 **MCP server** sharing the same query engine.
 
-## Status (Beta v1)
+## Status (v0.2)
 
 Supported languages:
 - **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting), `use` imports, and `include_*!` links.
@@ -63,7 +63,7 @@ All query commands automatically refresh changed files before running (pass `--n
 
 The index updates **automatically on every query** (both CLI commands and MCP tool calls) — it does **not** depend on Git commits or manual rescans.
 
-Before executing a query, `cairn` compares each file's `(mtime, size)` against its SQLite cache in a few milliseconds and only re-indexes added, modified, or deleted files. Each scan runs inside a single atomic `IMMEDIATE` transaction so concurrent callers stay safe and interrupted scans never leave broken edges.
+Before executing a query, `cairn` compares each file's `(mtime, size)` against its SQLite cache in a few milliseconds and only re-indexes added, modified, or deleted files. Each scan runs inside a single atomic `IMMEDIATE` transaction with **incremental edge resolution** — editing a file only re-resolves outgoing edges from changed files and incoming edges matching changed/added/removed symbols (falling back to full resolution only for cold scans or bulk changes affecting ≥25% of the repo).
 
 - `cairn scan --force` — rebuild the entire index from scratch.
 - `--no-refresh` — skip the automatic check for a query.

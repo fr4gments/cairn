@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -9,7 +9,7 @@ use crate::model::{
     Confidence, EdgeKind, EdgeRecord, ExtractedFile, FileMeta, Language, SymbolKind, SymbolRecord,
 };
 
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "3";
 
 /// A parsed file ready to be applied inside a single atomic scan transaction.
 #[derive(Debug, Clone)]
@@ -205,6 +205,19 @@ impl Database {
             |r| r.get(0),
         )?;
 
+        let current_version = current_schema_version(&tx)?;
+        if has_files && current_version.as_deref() == Some("2") {
+            // In-place v2 -> v3 migration: add index supporting incremental edge resolution.
+            tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);")?;
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SCHEMA_VERSION],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+
         if has_files {
             tx.execute_batch(
                 "DROP TABLE IF EXISTS symbols_fts;
@@ -272,7 +285,8 @@ impl Database {
              CREATE INDEX IF NOT EXISTS idx_edges_dst_symbol_id ON edges(dst_symbol_id);
              CREATE INDEX IF NOT EXISTS idx_edges_dst_name ON edges(dst_name);
              CREATE INDEX IF NOT EXISTS idx_edges_dst_file_id ON edges(dst_file_id);
-             CREATE INDEX IF NOT EXISTS idx_edges_src_file_id ON edges(src_file_id);",
+             CREATE INDEX IF NOT EXISTS idx_edges_src_file_id ON edges(src_file_id);
+             CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);",
         )?;
 
         tx.execute(
@@ -316,7 +330,8 @@ impl Database {
         Ok(())
     }
 
-    /// Atomically applies all file updates and removals, re-resolves edges, and updates metadata
+    /// Atomically applies all file updates and removals, re-resolves edges (incrementally
+    /// when a small subset of the repo changed, otherwise in full), and updates metadata
     /// inside a single `IMMEDIATE` transaction.
     pub fn apply_scan_batch(
         &mut self,
@@ -329,11 +344,73 @@ impl Database {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        let existing_file_count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
+        let changed_count = updates.len() + removed.len();
+        let use_incremental =
+            existing_file_count > 0 && changed_count * 4 < (existing_file_count as usize).max(1);
+
+        let mut dirty_symbol_names: HashSet<String> = HashSet::new();
+        let mut lookup_names: HashSet<String> = HashSet::new();
+        let mut had_path_changes = !removed.is_empty();
+
+        if use_incremental {
+            let mut exists_stmt = tx.prepare("SELECT 1 FROM files WHERE path = ?1")?;
+            let mut sym_stmt = tx.prepare(
+                "SELECT s.name, s.qualified_name
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE f.path = ?1",
+            )?;
+
+            for old_path in removed {
+                let rows = sym_stmt.query_map(params![old_path], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (name, qname) = row?;
+                    dirty_symbol_names.insert(name);
+                    dirty_symbol_names.insert(qname);
+                }
+            }
+
+            for u in updates {
+                let exists = exists_stmt
+                    .query_row(params![u.path], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    had_path_changes = true;
+                } else {
+                    let rows = sym_stmt.query_map(params![u.path], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    for row in rows {
+                        let (name, qname) = row?;
+                        dirty_symbol_names.insert(name);
+                        dirty_symbol_names.insert(qname);
+                    }
+                }
+                for sym in &u.extracted.symbols {
+                    dirty_symbol_names.insert(sym.name.clone());
+                    dirty_symbol_names.insert(sym.qualified_name.clone());
+                }
+                for edge in &u.extracted.edges {
+                    if !matches!(edge.kind, EdgeKind::IncludesFile) {
+                        lookup_names.insert(edge.dst_name.clone());
+                    }
+                }
+            }
+
+            lookup_names.extend(dirty_symbol_names.iter().cloned());
+        }
+
         for old_path in removed {
             remove_file_in_tx(&tx, old_path)?;
         }
+        let mut updated_file_ids: Vec<i64> = Vec::with_capacity(updates.len());
         for u in updates {
-            replace_file_in_tx(
+            let fid = replace_file_in_tx(
                 &tx,
                 &u.path,
                 u.lang,
@@ -342,9 +419,20 @@ impl Database {
                 u.line_count,
                 &u.extracted,
             )?;
+            updated_file_ids.push(fid);
         }
 
-        resolve_edges_in_tx(&tx)?;
+        if use_incremental {
+            resolve_edges_incremental_in_tx(
+                &tx,
+                &updated_file_ids,
+                &dirty_symbol_names,
+                &lookup_names,
+                had_path_changes,
+            )?;
+        } else {
+            resolve_edges_in_tx(&tx)?;
+        }
 
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('last_scan_unix', ?1)
@@ -746,23 +834,26 @@ impl Database {
     }
 }
 
-fn schema_is_current(conn: &Connection) -> Result<bool> {
+fn current_schema_version(conn: &Connection) -> Result<Option<String>> {
     let has_meta: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
         [],
         |r| r.get(0),
     )?;
     if !has_meta {
-        return Ok(false);
+        return Ok(None);
     }
-    let version: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'schema_version'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(version.as_deref() == Some(SCHEMA_VERSION))
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = 'schema_version'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn schema_is_current(conn: &Connection) -> Result<bool> {
+    Ok(current_schema_version(conn)?.as_deref() == Some(SCHEMA_VERSION))
 }
 
 fn ensure_safe_directory(dir: &Path) -> Result<()> {
@@ -826,7 +917,7 @@ fn replace_file_in_tx(
     size_bytes: i64,
     line_count: u32,
     extracted: &ExtractedFile,
-) -> Result<()> {
+) -> Result<i64> {
     remove_file_in_tx(tx, path)?;
 
     tx.execute(
@@ -895,30 +986,288 @@ fn replace_file_in_tx(
         }
     }
 
+    Ok(file_id)
+}
+
+struct EdgeToResolve {
+    id: i64,
+    src_file_id: i64,
+    dst_name: String,
+    kind: EdgeKind,
+    old_sym: Option<i64>,
+    old_file: Option<i64>,
+    old_conf: Confidence,
+}
+
+fn resolve_single_edge(
+    edge: &EdgeToResolve,
+    file_info_by_id: &HashMap<i64, (String, String)>,
+    file_by_path: &HashMap<String, i64>,
+    all_paths: &[String],
+    by_qualified: &HashMap<String, Vec<SymLookupEntry>>,
+    by_name: &HashMap<String, Vec<SymLookupEntry>>,
+) -> Option<(Option<i64>, Option<i64>, Confidence)> {
+    let (src_path, src_lang) = file_info_by_id.get(&edge.src_file_id)?;
+
+    let resolved = match edge.kind {
+        EdgeKind::IncludesFile => {
+            let normalized = resolve_relative_path(src_path, &edge.dst_name);
+            if let Some(&fid) = file_by_path.get(&normalized) {
+                (None, Some(fid), Confidence::Exact)
+            } else {
+                let norm_dst = edge.dst_name.replace('\\', "/");
+                let suffix = norm_dst.trim_start_matches("./");
+                let mut matches = all_paths
+                    .iter()
+                    .filter(|p| p.as_str() == suffix || p.ends_with(&format!("/{suffix}")))
+                    .collect::<Vec<_>>();
+                if matches.len() == 1 {
+                    let fid = file_by_path[matches.remove(0)];
+                    (None, Some(fid), Confidence::Exact)
+                } else {
+                    (None, None, Confidence::Unresolved)
+                }
+            }
+        }
+        EdgeKind::Calls | EdgeKind::ReadsUniform => resolve_callable(
+            edge.src_file_id,
+            src_path,
+            src_lang,
+            &edge.dst_name,
+            by_qualified,
+            by_name,
+        ),
+        EdgeKind::Imports | EdgeKind::UsesType => {
+            if let Some(cands) = by_qualified.get(&edge.dst_name) {
+                let same_lang: Vec<&SymLookupEntry> =
+                    cands.iter().filter(|c| c.language == *src_lang).collect();
+                if same_lang.len() == 1 {
+                    (Some(same_lang[0].id), None, Confidence::Exact)
+                } else {
+                    (None, None, Confidence::Unresolved)
+                }
+            } else {
+                (None, None, Confidence::Unresolved)
+            }
+        }
+    };
+
+    Some(resolved)
+}
+
+fn load_all_files_maps(
+    tx: &Transaction<'_>,
+) -> Result<(HashMap<String, i64>, HashMap<i64, (String, String)>, Vec<String>)> {
+    let mut file_by_path: HashMap<String, i64> = HashMap::new();
+    let mut file_info_by_id: HashMap<i64, (String, String)> = HashMap::new();
+    let mut stmt = tx.prepare("SELECT id, path, language FROM files")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, path, lang) = row?;
+        file_by_path.insert(path.clone(), id);
+        file_info_by_id.insert(id, (path, lang));
+    }
+    let mut all_paths: Vec<String> = file_by_path.keys().cloned().collect();
+    all_paths.sort();
+    Ok((file_by_path, file_info_by_id, all_paths))
+}
+
+fn resolve_edges_incremental_in_tx(
+    tx: &Transaction<'_>,
+    updated_file_ids: &[i64],
+    dirty_symbol_names: &HashSet<String>,
+    lookup_names: &HashSet<String>,
+    had_path_changes: bool,
+) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _cairn_updated_files (file_id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _cairn_dirty_syms (name TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _cairn_lookup_names (name TEXT PRIMARY KEY);
+         DELETE FROM _cairn_updated_files;
+         DELETE FROM _cairn_dirty_syms;
+         DELETE FROM _cairn_lookup_names;",
+    )?;
+
+    {
+        let mut ins = tx.prepare("INSERT OR IGNORE INTO _cairn_updated_files(file_id) VALUES (?1)")?;
+        for &fid in updated_file_ids {
+            ins.execute(params![fid])?;
+        }
+    }
+    {
+        let mut ins = tx.prepare("INSERT OR IGNORE INTO _cairn_dirty_syms(name) VALUES (?1)")?;
+        for name in dirty_symbol_names {
+            ins.execute(params![name])?;
+        }
+    }
+    {
+        let mut ins = tx.prepare("INSERT OR IGNORE INTO _cairn_lookup_names(name) VALUES (?1)")?;
+        for name in lookup_names {
+            ins.execute(params![name])?;
+        }
+    }
+
+    let mut seen_edge_ids: HashSet<i64> = HashSet::new();
+    let mut affected_edges: Vec<EdgeToResolve> = Vec::new();
+    let mut has_include_edges = false;
+
+    let mut push_edge_rows = |sql: &str| -> Result<()> {
+        let mut stmt = tx.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, src_file_id, dst_name, kind_str, old_sym, old_file, old_conf_str) = row?;
+            if seen_edge_ids.insert(id) {
+                let kind = EdgeKind::from_str_db(&kind_str);
+                if kind == EdgeKind::IncludesFile {
+                    has_include_edges = true;
+                }
+                affected_edges.push(EdgeToResolve {
+                    id,
+                    src_file_id,
+                    dst_name,
+                    kind,
+                    old_sym,
+                    old_file,
+                    old_conf: Confidence::from_str_db(&old_conf_str),
+                });
+            }
+        }
+        Ok(())
+    };
+
+    if !updated_file_ids.is_empty() {
+        push_edge_rows(
+            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence
+             FROM edges
+             WHERE src_file_id IN (SELECT file_id FROM _cairn_updated_files)",
+        )?;
+    }
+    if !dirty_symbol_names.is_empty() {
+        push_edge_rows(
+            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence
+             FROM edges
+             WHERE dst_name IN (SELECT name FROM _cairn_dirty_syms)",
+        )?;
+    }
+    if had_path_changes {
+        push_edge_rows(
+            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence
+             FROM edges
+             WHERE kind = 'includes_file'",
+        )?;
+    } else if !updated_file_ids.is_empty() {
+        // Re-link any include_str! edge whose target file row was replaced (ON DELETE SET NULL).
+        push_edge_rows(
+            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence
+             FROM edges
+             WHERE kind = 'includes_file' AND dst_file_id IS NULL",
+        )?;
+    }
+
+    if !affected_edges.is_empty() {
+        let (file_by_path, file_info_by_id, all_paths) = if has_include_edges {
+            load_all_files_maps(tx)?
+        } else {
+            let mut info: HashMap<i64, (String, String)> = HashMap::new();
+            let mut stmt = tx.prepare("SELECT path, language FROM files WHERE id = ?1")?;
+            let unique_src: HashSet<i64> = affected_edges.iter().map(|e| e.src_file_id).collect();
+            for fid in unique_src {
+                if let Some((path, lang)) = stmt
+                    .query_row(params![fid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .optional()?
+                {
+                    info.insert(fid, (path, lang));
+                }
+            }
+            (HashMap::new(), info, Vec::new())
+        };
+
+        let mut by_qualified: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
+        let mut by_name: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
+        if !lookup_names.is_empty() {
+            let mut stmt = tx.prepare(
+                "SELECT s.id, s.file_id, f.path, f.language, s.name, s.qualified_name
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.name IN (SELECT name FROM _cairn_lookup_names)
+                    OR s.qualified_name IN (SELECT name FROM _cairn_lookup_names)",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, file_id, file_path, language, name, qualified_name) = row?;
+                by_qualified
+                    .entry(qualified_name)
+                    .or_default()
+                    .push(SymLookupEntry {
+                        id,
+                        file_id,
+                        file_path: file_path.clone(),
+                        language: language.clone(),
+                    });
+                by_name.entry(name).or_default().push(SymLookupEntry {
+                    id,
+                    file_id,
+                    file_path,
+                    language,
+                });
+            }
+        }
+
+        let mut upd = tx.prepare(
+            "UPDATE edges SET dst_symbol_id = ?1, dst_file_id = ?2, confidence = ?3 WHERE id = ?4",
+        )?;
+        for edge in &affected_edges {
+            if let Some((new_sym, new_file, new_conf)) = resolve_single_edge(
+                edge,
+                &file_info_by_id,
+                &file_by_path,
+                &all_paths,
+                &by_qualified,
+                &by_name,
+            ) && (new_sym, new_file, new_conf) != (edge.old_sym, edge.old_file, edge.old_conf)
+            {
+                upd.execute(params![new_sym, new_file, new_conf.as_str(), edge.id])?;
+            }
+        }
+    }
+
+    tx.execute_batch(
+        "DELETE FROM _cairn_updated_files;
+         DELETE FROM _cairn_dirty_syms;
+         DELETE FROM _cairn_lookup_names;",
+    )?;
     Ok(())
 }
 
 fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
-    let mut file_by_path: HashMap<String, i64> = HashMap::new();
-    let mut file_info_by_id: HashMap<i64, (String, String)> = HashMap::new();
-    {
-        let mut stmt = tx.prepare("SELECT id, path, language FROM files")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, path, lang) = row?;
-            file_by_path.insert(path.clone(), id);
-            file_info_by_id.insert(id, (path, lang));
-        }
-    }
-
-    let mut all_paths: Vec<String> = file_by_path.keys().cloned().collect();
-    all_paths.sort();
+    let (file_by_path, file_info_by_id, all_paths) = load_all_files_maps(tx)?;
 
     let mut by_qualified: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
     let mut by_name: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
@@ -977,58 +1326,24 @@ fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
 
         for row in rows {
             let (edge_id, src_file_id, dst_name, kind_str, old_sym, old_file, old_conf_str) = row?;
-            let kind = EdgeKind::from_str_db(&kind_str);
-            let old_conf = Confidence::from_str_db(&old_conf_str);
-            let Some((src_path, src_lang)) = file_info_by_id.get(&src_file_id) else {
-                continue;
+            let edge = EdgeToResolve {
+                id: edge_id,
+                src_file_id,
+                dst_name,
+                kind: EdgeKind::from_str_db(&kind_str),
+                old_sym,
+                old_file,
+                old_conf: Confidence::from_str_db(&old_conf_str),
             };
-
-            let (new_sym, new_file, new_conf) = match kind {
-                EdgeKind::IncludesFile => {
-                    let normalized = resolve_relative_path(src_path, &dst_name);
-                    if let Some(&fid) = file_by_path.get(&normalized) {
-                        (None, Some(fid), Confidence::Exact)
-                    } else {
-                        let norm_dst = dst_name.replace('\\', "/");
-                        let suffix = norm_dst.trim_start_matches("./");
-                        let mut matches = all_paths
-                            .iter()
-                            .filter(|p| {
-                                p.as_str() == suffix || p.ends_with(&format!("/{suffix}"))
-                            })
-                            .collect::<Vec<_>>();
-                        if matches.len() == 1 {
-                            let fid = file_by_path[matches.remove(0)];
-                            (None, Some(fid), Confidence::Exact)
-                        } else {
-                            (None, None, Confidence::Unresolved)
-                        }
-                    }
-                }
-                EdgeKind::Calls | EdgeKind::ReadsUniform => resolve_callable(
-                    src_file_id,
-                    src_path,
-                    src_lang,
-                    &dst_name,
-                    &by_qualified,
-                    &by_name,
-                ),
-                EdgeKind::Imports | EdgeKind::UsesType => {
-                    if let Some(cands) = by_qualified.get(&dst_name) {
-                        let same_lang: Vec<&SymLookupEntry> =
-                            cands.iter().filter(|c| c.language == *src_lang).collect();
-                        if same_lang.len() == 1 {
-                            (Some(same_lang[0].id), None, Confidence::Exact)
-                        } else {
-                            (None, None, Confidence::Unresolved)
-                        }
-                    } else {
-                        (None, None, Confidence::Unresolved)
-                    }
-                }
-            };
-
-            if (new_sym, new_file, new_conf) != (old_sym, old_file, old_conf) {
+            if let Some((new_sym, new_file, new_conf)) = resolve_single_edge(
+                &edge,
+                &file_info_by_id,
+                &file_by_path,
+                &all_paths,
+                &by_qualified,
+                &by_name,
+            ) && (new_sym, new_file, new_conf) != (edge.old_sym, edge.old_file, edge.old_conf)
+            {
                 updates.push((edge_id, new_sym, new_file, new_conf));
             }
         }
@@ -1737,5 +2052,176 @@ mod tests {
         assert!(Database::open(&leaf_link.join("index.db")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_edge_resolution_matches_full_resolution() {
+        let mut db = Database::open_in_memory().unwrap();
+
+        let snapshot_edges = |db: &Database| -> Vec<(String, String, String, u32, Option<String>, Option<String>, String)> {
+            let mut stmt = db
+                .conn
+                .prepare(
+                    "SELECT sf.path, e.dst_name, e.kind, e.line, ds.qualified_name, df.path, e.confidence
+                     FROM edges e
+                     JOIN files sf ON sf.id = e.src_file_id
+                     LEFT JOIN symbols ds ON ds.id = e.dst_symbol_id
+                     LEFT JOIN files df ON df.id = e.dst_file_id
+                     ORDER BY sf.path, e.line, e.dst_name, e.kind",
+                )
+                .unwrap();
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+
+        let mut initial = Vec::new();
+        for i in 0..22 {
+            initial.push(PendingFileUpdate {
+                path: format!("src/mod_{i}.rs"),
+                lang: Language::Rust,
+                mtime_ns: 1,
+                size_bytes: 10,
+                line_count: 5,
+                extracted: ExtractedFile {
+                    symbols: vec![make_sym(
+                        SymbolKind::Function,
+                        &format!("fn_{i}"),
+                        &format!("fn_{i}"),
+                        1,
+                        3,
+                    )],
+                    edges: vec![ExtractedEdge {
+                        src_symbol_index: Some(0),
+                        dst_name: if i == 0 {
+                            "shared".to_string()
+                        } else if i == 1 {
+                            "future_fn".to_string()
+                        } else {
+                            "fn_0".to_string()
+                        },
+                        kind: EdgeKind::Calls,
+                        line: 2,
+                    }],
+                },
+            });
+        }
+        initial.push(PendingFileUpdate {
+            path: "src/shared_a.rs".to_string(),
+            lang: Language::Rust,
+            mtime_ns: 1,
+            size_bytes: 10,
+            line_count: 3,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "shared", "shared", 1, 3)],
+                edges: vec![],
+            },
+        });
+        initial.push(PendingFileUpdate {
+            path: "src/host.rs".to_string(),
+            lang: Language::Rust,
+            mtime_ns: 1,
+            size_bytes: 10,
+            line_count: 3,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "load", "load", 1, 3)],
+                edges: vec![ExtractedEdge {
+                    src_symbol_index: Some(0),
+                    dst_name: "../shaders/fx.wgsl".to_string(),
+                    kind: EdgeKind::IncludesFile,
+                    line: 2,
+                }],
+            },
+        });
+        initial.push(PendingFileUpdate {
+            path: "shaders/fx.wgsl".to_string(),
+            lang: Language::Wgsl,
+            mtime_ns: 1,
+            size_bytes: 10,
+            line_count: 3,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "fx_main", "fx_main", 1, 3)],
+                edges: vec![],
+            },
+        });
+
+        db.apply_scan_batch(&initial, &[], "/repo", 1).unwrap();
+
+        // 1. Modify shader (same path -> new file_id must re-link include_str!).
+        let upd_shader = PendingFileUpdate {
+            path: "shaders/fx.wgsl".to_string(),
+            lang: Language::Wgsl,
+            mtime_ns: 2,
+            size_bytes: 12,
+            line_count: 4,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "fx_main", "fx_main", 1, 4)],
+                edges: vec![],
+            },
+        };
+        db.apply_scan_batch(&[upd_shader], &[], "/repo", 2).unwrap();
+        let inc_snap = snapshot_edges(&db);
+        db.resolve_edges().unwrap();
+        assert_eq!(inc_snap, snapshot_edges(&db));
+
+        // 1b. Modify a pure Rust file with NO include_str! edges (exercises the non-include incremental branch).
+        let upd_mod = PendingFileUpdate {
+            path: "src/mod_0.rs".to_string(),
+            lang: Language::Rust,
+            mtime_ns: 2,
+            size_bytes: 12,
+            line_count: 5,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "fn_0", "fn_0", 1, 3)],
+                edges: vec![ExtractedEdge {
+                    src_symbol_index: Some(0),
+                    dst_name: "shared".to_string(),
+                    kind: EdgeKind::Calls,
+                    line: 2,
+                }],
+            },
+        };
+        db.apply_scan_batch(&[upd_mod], &[], "/repo", 2).unwrap();
+        let inc_snap = snapshot_edges(&db);
+        db.resolve_edges().unwrap();
+        assert_eq!(inc_snap, snapshot_edges(&db));
+
+        // 2. Add a file that shadows `shared` (Exact -> Ambiguous) and defines `future_fn` (Unresolved -> Exact).
+        let added = PendingFileUpdate {
+            path: "src/shared_b.rs".to_string(),
+            lang: Language::Rust,
+            mtime_ns: 3,
+            size_bytes: 15,
+            line_count: 6,
+            extracted: ExtractedFile {
+                symbols: vec![
+                    make_sym(SymbolKind::Function, "shared", "shared", 1, 2),
+                    make_sym(SymbolKind::Function, "future_fn", "future_fn", 4, 6),
+                ],
+                edges: vec![],
+            },
+        };
+        db.apply_scan_batch(&[added], &[], "/repo", 3).unwrap();
+        let inc_snap = snapshot_edges(&db);
+        db.resolve_edges().unwrap();
+        assert_eq!(inc_snap, snapshot_edges(&db));
+
+        // 3. Remove `shared_b.rs` (`shared` -> Exact again, `future_fn` -> Unresolved again).
+        db.apply_scan_batch(&[], &["src/shared_b.rs".to_string()], "/repo", 4)
+            .unwrap();
+        let inc_snap = snapshot_edges(&db);
+        db.resolve_edges().unwrap();
+        assert_eq!(inc_snap, snapshot_edges(&db));
     }
 }
