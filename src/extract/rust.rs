@@ -34,7 +34,7 @@ impl LanguageExtractor for RustExtractor {
     }
 }
 
-const MAX_AST_DEPTH: usize = 256;
+const MAX_AST_DEPTH: usize = 512;
 
 struct WalkFrame<'tree> {
     node: Node<'tree>,
@@ -360,7 +360,8 @@ impl<'a> WalkCtx<'a> {
                 _ => {}
             }
 
-            if depth >= MAX_AST_DEPTH {
+            let is_flat_else_if = node.kind() == "else_clause";
+            if !is_flat_else_if && depth >= MAX_AST_DEPTH {
                 continue;
             }
             let mut cursor = node.walk();
@@ -372,12 +373,20 @@ impl<'a> WalkCtx<'a> {
                 } else {
                     String::new()
                 };
+                // Do not inflate nesting depth for `else if` chains.
+                let next_depth = if child.kind() == "else_clause"
+                    || (is_flat_else_if && child.kind() == "if_expression")
+                {
+                    depth
+                } else {
+                    depth + 1
+                };
                 stack.push(WalkFrame {
                     node: child,
                     parent_symbol_index,
                     current_impl_type: current_impl_type.clone(),
                     enclosing_callable_index,
-                    depth: depth + 1,
+                    depth: next_depth,
                     doc: child_doc,
                 });
             }
@@ -990,6 +999,26 @@ const S: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/a.wgs
         let extracted = RustExtractor.extract(&src).expect("extract should succeed");
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
         assert!(!extracted.symbols.is_empty());
+    }
+
+    #[test]
+    fn preserves_calls_in_long_else_if_chain() {
+        let mut src = String::from("fn dispatch(x: i32) {\n    if cond_0(x) { act_0(); }\n");
+        for i in 1..300 {
+            src.push_str(&format!("    else if cond_{i}(x) {{ act_{i}(); }}\n"));
+        }
+        src.push_str("}\n");
+
+        let extracted = RustExtractor.extract(&src).expect("extract should succeed");
+        let calls: HashSet<&str> = extracted
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| e.dst_name.as_str())
+            .collect();
+        assert!(calls.contains("cond_299"), "expected cond_299 in extracted calls");
+        assert!(calls.contains("act_299"), "expected act_299 in extracted calls");
+        assert_eq!(calls.len(), 600);
     }
 
     #[test]

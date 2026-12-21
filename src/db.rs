@@ -99,24 +99,44 @@ impl Database {
             bail!("refusing to open symlink database: {}", db_path.display());
         }
 
-        // Reject symlink parent directories and create missing parents securely.
-        if let Some(parent) = db_path.parent()
+        // Reject symlink leaf parent directory, create missing parents, then
+        // canonicalize the parent so OS symlinks in ancestor paths (Fedora
+        // `/home -> /var/home`, macOS `/var -> /private/var`) work with
+        // `SQLITE_OPEN_NOFOLLOW` even for explicit `--db` paths.
+        let open_path = if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
             ensure_safe_directory(parent)?;
-        }
+            let canon_parent = parent.canonicalize().with_context(|| {
+                format!("failed to canonicalize db directory {}", parent.display())
+            })?;
+            let file_name = db_path
+                .file_name()
+                .with_context(|| format!("invalid database file path {}", db_path.display()))?;
+            let resolved = canon_parent.join(file_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&resolved)
+                && meta.file_type().is_symlink()
+            {
+                bail!("refusing to open symlink database: {}", resolved.display());
+            }
+            resolved
+        } else {
+            db_path.to_path_buf()
+        };
 
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let conn = Connection::open_with_flags(db_path, flags)
-            .with_context(|| format!("failed to open sqlite db {}", db_path.display()))?;
+        let conn = Connection::open_with_flags(&open_path, flags)
+            .with_context(|| format!("failed to open sqlite db {}", open_path.display()))?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("failed to secure permissions on {}", db_path.display()))?;
+            std::fs::set_permissions(&open_path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!("failed to secure permissions on {}", open_path.display())
+                })?;
         }
 
         let mut db = Self { conn };
@@ -1705,6 +1725,12 @@ mod tests {
         let db_path = cache_dir.join("index.db");
         let db = Database::open(&db_path).unwrap();
         assert_eq!(db.totals().unwrap().0, 0);
+
+        // Explicit `--db` passing through a symlinked ancestor (like macOS TMPDIR
+        // `/var -> /private/var` or Fedora `--db ~/sub/index.db`) must also succeed.
+        let explicit_via_symlink_ancestor = link_base.join("sub").join("index.db");
+        let db2 = Database::open(&explicit_via_symlink_ancestor).unwrap();
+        assert_eq!(db2.totals().unwrap().0, 0);
 
         let leaf_link = dir.join("leaf_link");
         std::os::unix::fs::symlink(&real_base, &leaf_link).unwrap();

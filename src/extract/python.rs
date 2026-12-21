@@ -177,7 +177,7 @@ impl<'a> PythonCollector<'a> {
                     }
                     continue;
                 }
-                "assignment" if parent_symbol_index.is_none() && depth <= 2 => {
+                "assignment" if parent_symbol_index.is_none() => {
                     if let Some(left) = node.child_by_field_name("left")
                         && left.kind() == "identifier"
                         && let Some(name) = self.node_text(left)
@@ -447,25 +447,34 @@ fn unquote_python_string(raw: &str) -> String {
 }
 
 fn collapse_truncate(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let mut out = String::new();
     let mut prev_ws = false;
+    let mut count = 0usize;
     for ch in input.chars() {
         if ch.is_whitespace() {
             if !out.is_empty() && !prev_ws {
-                out.push(' ');
+                prev_ws = true;
             }
-            prev_ws = true;
         } else {
+            if prev_ws {
+                if count + 1 >= max_chars {
+                    break;
+                }
+                out.push(' ');
+                count += 1;
+                prev_ws = false;
+            }
+            if count >= max_chars {
+                break;
+            }
             out.push(ch);
-            prev_ws = false;
+            count += 1;
         }
     }
-    let trimmed = out.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        trimmed.chars().take(max_chars).collect()
-    }
+    out
 }
 
 fn is_noisy_call(name: &str) -> bool {
@@ -673,5 +682,32 @@ class Simulation:
         let start = std::time::Instant::now();
         let _extracted = PythonExtractor.extract(&src).expect("extract should succeed");
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn extracts_module_constants_inside_try_if_and_chained_assignments() {
+        let src = r#"
+try:
+    import numpy
+    HAS_NUMPY = True
+except ImportError:
+    HAS_NUMPY = False
+
+if True:
+    DEFAULT_PATH = "/tmp"
+
+MAX = LIMIT = 10
+"#;
+        let extracted = PythonExtractor.extract(src).expect("extract should succeed");
+        let consts: Vec<&str> = extracted
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Const)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert!(consts.contains(&"HAS_NUMPY"), "missing HAS_NUMPY in {consts:?}");
+        assert!(consts.contains(&"DEFAULT_PATH"), "missing DEFAULT_PATH in {consts:?}");
+        assert!(consts.contains(&"MAX"), "missing MAX in {consts:?}");
+        assert!(consts.contains(&"LIMIT"), "missing LIMIT in {consts:?}");
     }
 }
