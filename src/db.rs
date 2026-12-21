@@ -11,6 +11,7 @@ use crate::model::{
 };
 
 const SCHEMA_VERSION: &str = "4";
+const SCHEMA_VERSION_NUM: u32 = 4;
 
 /// A parsed file ready to be applied inside a single atomic scan transaction.
 #[derive(Debug, Clone)]
@@ -207,6 +208,16 @@ impl Database {
         )?;
 
         let current_version = current_schema_version(&tx)?;
+        if has_files {
+            if let Some(ref v_str) = current_version
+                && let Ok(v_num) = v_str.parse::<u32>()
+                && v_num > SCHEMA_VERSION_NUM
+            {
+                bail!(
+                    "index database uses newer schema version {v_num} (this cairn supports up to v{SCHEMA_VERSION_NUM}); upgrade cairn or remove the cache file"
+                );
+            }
+        }
         if has_files && matches!(current_version.as_deref(), Some("2") | Some("3")) {
             if current_version.as_deref() == Some("2") {
                 tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);")?;
@@ -2402,5 +2413,56 @@ mod tests {
         let or_q = build_fts_or_query("a b alpha c beta").unwrap();
         assert_eq!(or_q, "\"alpha\"* OR \"beta\"*");
         assert!(build_fts_or_query("a b c").is_none());
+    }
+
+    #[test]
+    fn open_refuses_newer_schema_version_without_wiping() {
+        let dir = std::env::temp_dir().join(format!("cairn-schema-future-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("future.db");
+
+        {
+            let mut db = Database::open(&db_path).unwrap();
+            let f = ExtractedFile {
+                symbols: vec![ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "keep_me".to_string(),
+                    qualified_name: "keep_me".to_string(),
+                    signature: "fn keep_me()".to_string(),
+                    doc: String::new(),
+                    start_line: 1,
+                    end_line: 2,
+                }],
+                edges: vec![],
+            };
+            db.replace_file_data("src/keep.rs", Language::Rust, 1, 20, 2, &f)
+                .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let err = match Database::open(&db_path) {
+            Ok(_) => panic!("expected error on newer schema version"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("newer schema version 99"),
+            "unexpected error: {err}"
+        );
+
+        // Existing rows must remain untouched (not wiped).
+        let raw = Connection::open(&db_path).unwrap();
+        let file_count: i64 = raw
+            .query_row("SELECT COUNT(*) FROM files WHERE path = 'src/keep.rs'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(file_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

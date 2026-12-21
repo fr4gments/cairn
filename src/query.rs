@@ -48,10 +48,10 @@ pub fn resolve_target(db: &Database, target: &str) -> Result<SymbolRecord> {
                     "  #{} | {} | {}:L{}-L{} | {}",
                     s.id,
                     s.kind.as_str(),
-                    sanitize_inline(&s.file_path),
+                    sanitize_explore_label(&s.file_path),
                     s.start_line,
                     s.end_line,
-                    sanitize_inline(&s.qualified_name)
+                    sanitize_explore_label(&s.qualified_name)
                 );
             }
             if matches.len() > 12 {
@@ -141,6 +141,7 @@ fn sanitize_code_line(s: &str) -> String {
 }
 
 const EXPLORE_MAX_LINE_CHARS: usize = 300;
+const EXPLORE_MAX_LABEL_CHARS: usize = 200;
 const EXPLORE_MAX_TOTAL_BYTES: usize = 64 * 1024;
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -151,6 +152,136 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         s.to_string()
     }
+}
+
+fn sanitize_explore_label(s: &str) -> String {
+    truncate_chars(&sanitize_inline(s), EXPLORE_MAX_LABEL_CHARS)
+}
+
+#[cfg(unix)]
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::{self, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "powerpc64",
+            target_arch = "s390x"
+        )
+    ))]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "powerpc64",
+                target_arch = "s390x"
+            )
+        ),
+        any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )
+    )))]
+    const O_NONBLOCK: i32 = 0;
+
+    let pre_meta = std::fs::metadata(path)?;
+    if !pre_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    if O_NONBLOCK != 0 {
+        opts.custom_flags(O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size ({} > {max_bytes} bytes)", meta.len()),
+        ));
+    }
+
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+#[cfg(not(unix))]
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::{self, Read};
+
+    let pre_meta = std::fs::metadata(path)?;
+    if !pre_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let file = std::fs::OpenOptions::new().read(true).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size ({} > {max_bytes} bytes)", meta.len()),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 enum ConfinedRead {
@@ -190,9 +321,11 @@ fn read_confined_file(repo_root: &Path, rel_path: &str) -> Result<ConfinedRead> 
                     sanitize_inline(rel_path)
                 );
             }
-            match std::fs::read_to_string(&canon_file) {
+            match read_regular_file_bounded(&canon_file, crate::scanner::MAX_FILE_BYTES) {
                 Ok(text) => Ok(ConfinedRead::Content(text)),
-                Err(err) => Ok(ConfinedRead::Unavailable(sanitize_inline(&err.to_string()))),
+                Err(err) => Ok(ConfinedRead::Unavailable(sanitize_explore_label(
+                    &err.to_string(),
+                ))),
             }
         }
         Err(err) => {
@@ -400,7 +533,7 @@ pub fn cmd_find(
 pub fn cmd_show(db: &Database, repo_root: &Path, target: &str, context: u32) -> Result<String> {
     let sym = resolve_target(db, target)?;
     let full_path = confine_path(repo_root, &sym.file_path)?;
-    let content = std::fs::read_to_string(&full_path)
+    let content = read_regular_file_bounded(&full_path, crate::scanner::MAX_FILE_BYTES)
         .with_context(|| format!("failed to read {}", sanitize_inline(&sym.file_path)))?;
 
     let start = sym.start_line.saturating_sub(context).max(1);
@@ -780,7 +913,7 @@ pub fn cmd_explore(
         max_lines,
         format!(
             "Explore '{}' ({seed_count} expanded, {total_found} matched, budget: {max_lines} lines)",
-            sanitize_inline(trimmed)
+            sanitize_explore_label(trimmed)
         ),
         &mut byte_cap_hit,
     );
@@ -802,8 +935,8 @@ pub fn cmd_explore(
         let reserved_neighbors = neighbor_lines.len().min(share.saturating_sub(5));
         let code_budget = share.saturating_sub(1 + reserved_neighbors).max(1);
 
-        let sym_path = sanitize_inline(&sym.file_path);
-        let sym_qname = sanitize_inline(&sym.qualified_name);
+        let sym_path = sanitize_explore_label(&sym.file_path);
+        let sym_qname = sanitize_explore_label(&sym.qualified_name);
         if !push_explore_line(
             &mut out_lines,
             &mut total_bytes,
@@ -944,10 +1077,10 @@ pub fn cmd_explore(
                     "  #{} | {} | {}:L{}-L{} | {}",
                     s.id,
                     s.kind.as_str(),
-                    sanitize_inline(&s.file_path),
+                    sanitize_explore_label(&s.file_path),
                     s.start_line,
                     s.end_line,
-                    sanitize_inline(&s.qualified_name)
+                    sanitize_explore_label(&s.qualified_name)
                 ),
                 &mut byte_cap_hit,
             ) {
@@ -965,8 +1098,8 @@ pub fn cmd_explore(
 
 fn build_explore_neighbors(db: &Database, sym: &SymbolRecord) -> Result<Vec<String>> {
     let mut lines = Vec::new();
-    let sym_path = sanitize_inline(&sym.file_path);
-    let sym_qname = sanitize_inline(&sym.qualified_name);
+    let sym_path = sanitize_explore_label(&sym.file_path);
+    let sym_qname = sanitize_explore_label(&sym.qualified_name);
 
     let incoming = db.incoming_edges_for_symbol(sym)?;
     let mut seen_callers: BTreeSet<(String, Option<String>, u32)> = BTreeSet::new();
@@ -987,10 +1120,11 @@ fn build_explore_neighbors(db: &Database, sym: &SymbolRecord) -> Result<Vec<Stri
                 .src_symbol_id
                 .map(|id| format!("#{id} "))
                 .unwrap_or_default();
-            let src_label = sanitize_inline(e.src_qualified_name.as_deref().unwrap_or("<file>"));
+            let src_label =
+                sanitize_explore_label(e.src_qualified_name.as_deref().unwrap_or("<file>"));
             lines.push(format!(
                 "    <- {id_label}{src_label} ({}:L{}, {})",
-                sanitize_inline(&e.src_file_path),
+                sanitize_explore_label(&e.src_file_path),
                 e.line,
                 e.confidence.as_str()
             ));
@@ -1022,7 +1156,7 @@ fn build_explore_neighbors(db: &Database, sym: &SymbolRecord) -> Result<Vec<Stri
                 .dst_symbol_id
                 .map(|id| format!("#{id} "))
                 .unwrap_or_default();
-            let dst_label = sanitize_inline(
+            let dst_label = sanitize_explore_label(
                 e.dst_qualified_name
                     .as_deref()
                     .or(e.dst_file_path.as_deref())
@@ -1031,7 +1165,7 @@ fn build_explore_neighbors(db: &Database, sym: &SymbolRecord) -> Result<Vec<Stri
             if let Some(ref dst_file) = e.dst_file_path {
                 lines.push(format!(
                     "    -> {id_label}{dst_label} ({}, {})",
-                    sanitize_inline(dst_file),
+                    sanitize_explore_label(dst_file),
                     e.confidence.as_str()
                 ));
             } else {
@@ -1052,7 +1186,7 @@ fn build_explore_neighbors(db: &Database, sym: &SymbolRecord) -> Result<Vec<Stri
         for e in includes.iter().take(3) {
             lines.push(format!(
                 "    <- {}:L{} ({})",
-                sanitize_inline(&e.src_file_path),
+                sanitize_explore_label(&e.src_file_path),
                 e.line,
                 e.confidence.as_str()
             ));
@@ -1713,5 +1847,102 @@ mod tests {
             journal_callers.contains("tests/test_other.py"),
             "RunJournal::close callers must include tests/test_other.py: {journal_callers}"
         );
+    }
+
+    #[test]
+    fn fifo_and_oversized_files_do_not_block_show_or_explore() {
+        let dir = std::env::temp_dir().join(format!("cairn-fifo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        std::fs::write(dir.join("src/a.rs"), "fn target_ok() { let v = 1; }\n").unwrap();
+        std::fs::write(dir.join("src/big.rs"), "fn target_big() { let v = 2; }\n").unwrap();
+        #[cfg(unix)]
+        std::fs::write(dir.join("src/fifo.rs"), "fn target_fifo() { let v = 3; }\n").unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        crate::scanner::scan_repo(&dir, &mut db, true).unwrap();
+
+        // Replace src/big.rs with an oversized file (> MAX_FILE_BYTES).
+        let big_data = vec![b'x'; (crate::scanner::MAX_FILE_BYTES + 1024) as usize];
+        std::fs::write(dir.join("src/big.rs"), big_data).unwrap();
+        assert!(cmd_show(&db, &dir, "target_big", 0).is_err());
+
+        #[cfg(unix)]
+        {
+            let fifo_path = dir.join("src/fifo.rs");
+            std::fs::remove_file(&fifo_path).unwrap();
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("mkfifo should be available on unix");
+            assert!(status.success());
+
+            assert!(cmd_show(&db, &dir, "target_fifo", 0).is_err());
+
+            let out = cmd_explore(&db, &dir, "target", None, 4, 80).unwrap();
+            assert!(out.contains("let v = 1;"), "regular file must still appear: {out}");
+            assert!(
+                out.contains("(unavailable: not a regular file)"),
+                "FIFO must be skipped without blocking: {out}"
+            );
+            assert!(
+                out.contains("exceeds maximum size"),
+                "oversized file must be reported unavailable: {out}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explore_truncates_giant_symbol_names_without_hiding_other_results() {
+        let dir = std::env::temp_dir().join(format!("cairn-giant-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        std::fs::write(dir.join("src/evil.rs"), "fn evil() { let e = 1; }\n").unwrap();
+        std::fs::write(dir.join("src/good.rs"), "fn good_fn() { let ok = 42; }\n").unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        let giant_name = format!("match_{}", "Z".repeat(70_000));
+        let evil = ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Function,
+                name: "match_evil".to_string(),
+                qualified_name: giant_name,
+                signature: "fn match_evil()".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 1,
+            }],
+            edges: vec![],
+        };
+        let good = ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Function,
+                name: "good_fn".to_string(),
+                qualified_name: "match_good_fn".to_string(),
+                signature: "fn good_fn()".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 1,
+            }],
+            edges: vec![],
+        };
+        db.replace_file_data("src/evil.rs", Language::Rust, 1, 20, 1, &evil)
+            .unwrap();
+        db.replace_file_data("src/good.rs", Language::Rust, 1, 20, 1, &good)
+            .unwrap();
+
+        let out = cmd_explore(&db, &dir, "match", None, 3, 60).unwrap();
+        assert!(out.len() < 4096, "output too large: {} bytes", out.len());
+        assert!(out.contains("chars)"), "expected truncated label: {out}");
+        assert!(out.contains("good_fn"), "normal result must not be masked: {out}");
+        assert!(out.contains("let ok = 42;"), "normal source must appear: {out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

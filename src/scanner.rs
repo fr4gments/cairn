@@ -10,7 +10,7 @@ use crate::extract::extract_file;
 use crate::model::{ExtractedFile, Language, ScanReport};
 
 /// Maximum source file size parsed by tree-sitter (2 MiB).
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<ScanReport> {
     let start = Instant::now();
