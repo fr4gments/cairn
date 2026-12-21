@@ -59,6 +59,15 @@ cairn --repo /path/to/repo impact painted_incidence
 
 All query commands automatically refresh changed files before running (pass `--no-refresh` to skip).
 
+## Automatic Index Updates
+
+The index updates **automatically on every query** (both CLI commands and MCP tool calls) — it does **not** depend on Git commits or manual rescans.
+
+Before executing a query, `cairn` compares each file's `(mtime, size)` against `.cairn/index.db` in a few milliseconds and only re-indexes added, modified, or deleted files. Cross-file edges are re-resolved only when at least one file changed.
+
+- `cairn scan --force` — rebuild the entire index from scratch.
+- `--no-refresh` — skip the automatic check for a query.
+
 ### Global flags
 - `--repo <PATH>` — repository root (default: `.`)
 - `--db <PATH>` — custom SQLite path (default: `<repo>/.cairn/index.db`)
@@ -82,10 +91,10 @@ Run `cairn` as a stdio MCP server exposing 7 tools (`cairn_map`, `cairn_outline`
 ## Prompt Snippet for AI Agents (`AGENTS.md` / `CLAUDE.md`)
 
 ```text
-Code navigation: `cairn` is installed globally with an auto-refreshing SQLite index in `.cairn/index.db`.
-Before reading large `.rs` or `.wgsl` files, locate symbols and dependencies with:
+Code navigation: `cairn` is installed globally with a SQLite index in `.cairn/index.db` that refreshes automatically on every query (no manual scan needed).
+Before reading large `.rs`, `.wgsl`, or `.py` files, locate symbols and dependencies with:
 - `cairn find <query>` / `cairn outline <file>`
-- `cairn show <file:symbol>` (reads only the symbol's exact lines)
+- `cairn show <file:symbol>` (reads only the symbol's exact lines; prefer `file:symbol` over `#id`)
 - `cairn callers <symbol>` / `cairn callees <symbol>` / `cairn impact <symbol>`
 ```
 
