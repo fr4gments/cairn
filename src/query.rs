@@ -13,14 +13,17 @@ pub fn resolve_target(db: &Database, target: &str) -> Result<SymbolRecord> {
         bail!("empty target");
     }
 
-    // Pure digits -> symbol ID
-    if target.chars().all(|c| c.is_ascii_digit()) {
-        let id: i64 = target
+    // Pure digits (with optional leading '#') -> symbol ID
+    let id_str = target.strip_prefix('#').unwrap_or(target);
+    if !id_str.is_empty() && id_str.chars().all(|c| c.is_ascii_digit()) {
+        let id: i64 = id_str
             .parse()
             .with_context(|| format!("invalid symbol id: {target}"))?;
-        return db
-            .get_symbol_by_id(id)?
-            .with_context(|| format!("no symbol found with id #{id}"));
+        return db.get_symbol_by_id(id)?.with_context(|| {
+            format!(
+                "no symbol found with id #{id} (IDs change when a file is reindexed; prefer file:symbol)"
+            )
+        });
     }
 
     // Single `:` (not `::`) -> file_suffix:symbol_name
@@ -505,5 +508,10 @@ mod tests {
 
         let impact = cmd_impact(&db, "helper", 2, 10).unwrap();
         assert!(impact.contains("Blast radius: 1 callers across 1 files"));
+
+        let by_hash = resolve_target(&db, "#1").unwrap();
+        assert_eq!(by_hash.name, "helper");
+        let by_bare = resolve_target(&db, "1").unwrap();
+        assert_eq!(by_bare.id, by_hash.id);
     }
 }
