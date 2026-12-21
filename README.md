@@ -20,9 +20,9 @@ Supported languages:
 Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
 - C, JavaScript/TypeScript, HTML/CSS, Assembly.
 
-## Benchmarks (v0.3.0)
+## Benchmarks (v0.4.0)
 
-Single native release binary: **8.4 MB** (no runtime, no background daemon).
+Single native release binary: **12 MB** (4 bundled tree-sitter grammars: Rust, WGSL, Python, C++ — no runtime, no background daemon).
 
 Measured on Linux x86-64 (release build, median of 3–5 runs for cold scans, incremental updates, warm checks, and `--no-refresh` queries):
 
@@ -31,6 +31,20 @@ Measured on Linux x86-64 (release build, median of 3–5 runs for cold scans, in
 | **4,000 Rust files** (40,000 call edges) | **591 ms** | **16.9 ms** | **16.1 ms** | **2.2 – 3.4 ms** | **6.1 MB** |
 | **303 mixed files** (226 Rust, 66 WGSL, 11 Python — 6,857 symbols, 35,865 edges) | **901 ms** | **17.9 ms** | **4.0 ms** | — | **7.6 MB** |
 | **293 mixed files** (284 Python, 9 Rust — 4,079 symbols, 20,485 edges) | **539 ms** | **27.1 ms** *(3,231-line file)* | **6.2 ms** | **2.1 – 3.3 ms** (`hotspots`: **16.7 ms**) | **5.2 MB** |
+
+### Token Efficiency (Context Reduction)
+
+Estimated token footprint (`chars / 4`) on real navigation tasks across the two mixed codebases above, comparing **reading the involved source files in full** vs. **`cairn` queries**:
+
+| Task | Involved files | Full-file read | With `cairn` | Reduction |
+|---|---:|---:|---:|---:|
+| Inspect a WGSL function + WGSL caller + Rust `include_str!` (`explore`) | 3 files (2,505 lines) | ~24,708 tok | **~286 tok** | **-98.8%** (86×) |
+| Find + show + 2-hop blast radius of a Rust method (`find` + `show` + `impact`) | 12 files (13,672 lines) | ~144,024 tok | **~988 tok** | **-99.3%** (146×) |
+| Outline a 3,231-line Python file + show 1 method (`outline` + `show`) | 1 file (3,231 lines) | ~37,303 tok | **~2,050 tok** | **-94.5%** (18×) |
+| Locate & inspect 1 method + callers in a 3,231-line Python file (`explore`) | 1 file (3,231 lines) | ~37,303 tok | **~172 tok** | **-99.5%** (217×) |
+| Inspect a Python method + 1-hop callers (`explore`) | 3 files (1,300 lines) | ~13,044 tok | **~488 tok** | **-96.3%** (27×) |
+
+> *Note: baselines compare against reading the involved files in full. Agents using `grep` + partial line ranges save less than raw full-file reads (typically **70–95%** in practice depending on file sizes and retries), while `explore` also collapses 3–5 sequential tool turns into a single call.*
 
 ## Install
 
