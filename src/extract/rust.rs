@@ -51,7 +51,7 @@ impl<'a> WalkCtx<'a> {
         let kind = node.kind();
 
         match kind {
-            "function_item" => {
+            "function_item" | "function_signature_item" => {
                 let name = node
                     .child_by_field_name("name")
                     .and_then(|n| self.node_text(n))
@@ -675,5 +675,28 @@ pub const FORWARD_SOURCE: &str = concat!(
             .map(|e| e.dst_name.as_str())
             .collect();
         assert_eq!(includes, vec!["../shaders/pbr_brdf.wgsl", "../shaders/suspension.wgsl"]);
+    }
+
+    #[test]
+    fn extracts_trait_method_signatures() {
+        let src = r#"
+pub trait LanguageExtractor {
+    fn language(&self) -> Language;
+    fn extract(&self, source: &str) -> Result<ExtractedFile>;
+}
+"#;
+        let extracted = RustExtractor.extract(src).expect("extract should succeed");
+        let lang_sig = extracted
+            .symbols
+            .iter()
+            .find(|s| s.kind == SymbolKind::Method && s.qualified_name == "LanguageExtractor::language")
+            .expect("should find LanguageExtractor::language");
+        assert!(lang_sig.parent_index.is_some());
+        let extract_sig = extracted
+            .symbols
+            .iter()
+            .find(|s| s.kind == SymbolKind::Method && s.qualified_name == "LanguageExtractor::extract")
+            .expect("should find LanguageExtractor::extract");
+        assert!(extract_sig.parent_index.is_some());
     }
 }

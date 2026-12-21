@@ -136,7 +136,14 @@ fn main() -> Result<()> {
                 ),
                 None => None,
             };
-            let kind_filter = kind.as_deref().map(SymbolKind::from_str_db);
+            let kind_filter = match kind {
+                Some(ref s) => Some(SymbolKind::from_str_loose(s).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown kind '{s}' (expected fn, method, shader, struct, class, enum, trait, impl, type, const, static, binding, mod, or macro)"
+                    )
+                })?),
+                None => None,
+            };
             println!("{}", query::cmd_find(&db, &q, lang_filter, kind_filter, limit)?);
         }
         Command::Show { target, context } => {

@@ -39,6 +39,7 @@ impl Database {
     fn configure_pragmas(&self) -> Result<()> {
         self.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
              PRAGMA synchronous = NORMAL;",
         )?;
@@ -476,18 +477,18 @@ impl Database {
             return Ok(exact);
         }
 
-        let suffix_pat = format!("%/{q_trimmed}");
+        let suffix_pat = format!("%/{}", escape_like(q_trimmed));
         let suffix = self.query_files(
-            "SELECT id, path, language, mtime_ns, size_bytes, line_count FROM files WHERE path LIKE ?1 ORDER BY path ASC",
+            "SELECT id, path, language, mtime_ns, size_bytes, line_count FROM files WHERE path LIKE ?1 ESCAPE '\\' ORDER BY path ASC",
             &suffix_pat,
         )?;
         if !suffix.is_empty() {
             return Ok(suffix);
         }
 
-        let sub_pat = format!("%{q_trimmed}%");
+        let sub_pat = format!("%{}%", escape_like(q_trimmed));
         self.query_files(
-            "SELECT id, path, language, mtime_ns, size_bytes, line_count FROM files WHERE path LIKE ?1 ORDER BY path ASC",
+            "SELECT id, path, language, mtime_ns, size_bytes, line_count FROM files WHERE path LIKE ?1 ESCAPE '\\' ORDER BY path ASC",
             &sub_pat,
         )
     }
@@ -576,7 +577,7 @@ impl Database {
         kind: Option<SymbolKind>,
         limit: usize,
     ) -> Result<Vec<SymbolRecord>> {
-        let pat = format!("%{}%", query.trim());
+        let pat = format!("%{}%", escape_like(query.trim()));
         let lang_str = lang.map(|l| l.as_str().to_string());
         let kind_str = kind.map(|k| k.as_str().to_string());
 
@@ -585,7 +586,7 @@ impl Database {
                     s.qualified_name, s.signature, s.doc, s.start_line, s.end_line
              FROM symbols s
              JOIN files f ON f.id = s.file_id
-             WHERE (s.qualified_name LIKE ?1 OR s.name LIKE ?1 OR s.signature LIKE ?1 OR s.doc LIKE ?1 OR f.path LIKE ?1)
+             WHERE (s.qualified_name LIKE ?1 ESCAPE '\\' OR s.name LIKE ?1 ESCAPE '\\' OR s.signature LIKE ?1 ESCAPE '\\' OR s.doc LIKE ?1 ESCAPE '\\' OR f.path LIKE ?1 ESCAPE '\\')
                AND (?2 IS NULL OR f.language = ?2)
                AND (?3 IS NULL OR s.kind = ?3)
              ORDER BY CASE WHEN s.name = ?4 THEN 0 WHEN s.qualified_name = ?4 THEN 1 ELSE 2 END,
@@ -623,14 +624,14 @@ impl Database {
         if let Some(suffix) = file_suffix {
             let norm = suffix.replace('\\', "/");
             let norm = norm.trim_start_matches("./");
-            let suffix_pat = format!("%/{norm}");
+            let suffix_pat = format!("%/{}", escape_like(norm));
             let mut stmt = self.conn.prepare(
                 "SELECT s.id, s.file_id, f.path, f.language, s.parent_id, s.kind, s.name,
                         s.qualified_name, s.signature, s.doc, s.start_line, s.end_line
                  FROM symbols s
                  JOIN files f ON f.id = s.file_id
                  WHERE (s.qualified_name = ?1 OR s.name = ?1)
-                   AND (f.path = ?2 OR f.path LIKE ?3)
+                   AND (f.path = ?2 OR f.path LIKE ?3 ESCAPE '\\')
                  ORDER BY CASE WHEN s.qualified_name = ?1 THEN 0 ELSE 1 END,
                           f.path ASC, s.start_line ASC",
             )?;
@@ -665,7 +666,8 @@ impl Database {
              LEFT JOIN files df ON df.id = e.dst_file_id
              LEFT JOIN symbols ds ON ds.id = e.dst_symbol_id
              WHERE e.dst_symbol_id = ?1
-                OR (e.dst_name = ?2 AND sf.language = ?3 AND e.kind IN ('calls', 'reads_uniform'))
+                OR (e.dst_name = ?2 AND sf.language = ?3 AND e.kind IN ('calls', 'reads_uniform')
+                    AND (e.dst_symbol_id IS NULL OR e.confidence = 'ambiguous'))
              ORDER BY sf.path ASC, e.line ASC",
         )?;
         let rows = stmt.query_map(
@@ -765,6 +767,12 @@ fn map_edge_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EdgeRecord> {
         line: row.get(9)?,
         confidence: Confidence::from_str_db(&conf_str),
     })
+}
+
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 fn build_fts_query(query: &str) -> Option<String> {
@@ -1131,5 +1139,76 @@ mod tests {
             resolve_relative_path("lib.rs", "shaders\\a.wgsl"),
             "shaders/a.wgsl"
         );
+    }
+
+    #[test]
+    fn incoming_edges_skip_exact_calls_to_other_symbols() {
+        let mut db = Database::open_in_memory().unwrap();
+        let file = ExtractedFile {
+            symbols: vec![
+                make_sym(SymbolKind::Method, "update", "Foo::update", 1, 3),
+                make_sym(SymbolKind::Method, "update", "Bar::update", 5, 7),
+                make_sym(SymbolKind::Function, "caller_bar", "caller_bar", 9, 12),
+                make_sym(SymbolKind::Function, "caller_ambig", "caller_ambig", 14, 17),
+            ],
+            edges: vec![
+                ExtractedEdge {
+                    src_symbol_index: Some(2),
+                    dst_name: "Bar::update".to_string(),
+                    kind: EdgeKind::Calls,
+                    line: 10,
+                },
+                ExtractedEdge {
+                    src_symbol_index: Some(3),
+                    dst_name: "update".to_string(),
+                    kind: EdgeKind::Calls,
+                    line: 15,
+                },
+            ],
+        };
+        db.replace_file_data("src/app.rs", Language::Rust, 1, 100, 17, &file)
+            .unwrap();
+        db.resolve_edges().unwrap();
+
+        let foo_update = db
+            .find_symbols_by_name("Foo::update", None)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let callers = db.incoming_edges_for_symbol(&foo_update).unwrap();
+        assert_eq!(callers.len(), 1);
+        assert_eq!(callers[0].src_qualified_name.as_deref(), Some("caller_ambig"));
+
+        let bar_update = db
+            .find_symbols_by_name("Bar::update", None)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let bar_callers = db.incoming_edges_for_symbol(&bar_update).unwrap();
+        assert_eq!(bar_callers.len(), 2);
+        assert!(bar_callers.iter().any(|c| c.src_qualified_name.as_deref() == Some("caller_bar")));
+    }
+
+    #[test]
+    fn like_search_escapes_wildcards() {
+        let mut db = Database::open_in_memory().unwrap();
+        let f1 = ExtractedFile {
+            symbols: vec![make_sym(SymbolKind::Function, "a_b", "a_b", 1, 2)],
+            edges: vec![],
+        };
+        let f2 = ExtractedFile {
+            symbols: vec![make_sym(SymbolKind::Function, "axb", "axb", 1, 2)],
+            edges: vec![],
+        };
+        db.replace_file_data("src/a_b.rs", Language::Rust, 1, 10, 2, &f1)
+            .unwrap();
+        db.replace_file_data("src/axb.rs", Language::Rust, 1, 10, 2, &f2)
+            .unwrap();
+        assert_eq!(db.find_files_matching("a_b.rs").unwrap().len(), 1);
+        let hits = db.search_like("a_b", Some(Language::Rust), None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "a_b");
     }
 }

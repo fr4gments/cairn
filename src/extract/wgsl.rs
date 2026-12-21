@@ -403,7 +403,12 @@ fn extract_signature(node: Node, source: &str, attrs: &[String]) -> String {
 fn extract_doc(node: Node, source: &str) -> String {
     let mut lines = Vec::new();
     let mut cur = node.prev_sibling();
+    let mut expected_row = node.start_position().row;
     while let Some(sib) = cur {
+        let sib_end_row = sib.end_position().row;
+        if expected_row > sib_end_row + 1 {
+            break;
+        }
         match sib.kind() {
             "line_comment" | "comment" => {
                 if let Some(text) = node_text(sib, source) {
@@ -422,6 +427,7 @@ fn extract_doc(node: Node, source: &str) -> String {
             }
             _ => break,
         }
+        expected_row = sib.start_position().row;
         cur = sib.prev_sibling();
     }
     lines.reverse();
@@ -674,5 +680,23 @@ fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
             e.kind == EdgeKind::ReadsUniform && e.dst_name == "t_albedo"
         });
         assert!(has_tex_read, "expected ReadsUniform edge for t_albedo");
+    }
+
+    #[test]
+    fn skips_detached_file_header_comment() {
+        let src = r#"
+// En-tête de fichier séparé par une ligne vide
+
+struct Light {
+    dir: vec3f,
+}
+"#;
+        let extracted = WgslExtractor.extract(src).expect("extract should succeed");
+        let light = extracted
+            .symbols
+            .iter()
+            .find(|s| s.name == "Light")
+            .expect("should find Light");
+        assert!(light.doc.is_empty(), "detached header comment should not attach: {}", light.doc);
     }
 }

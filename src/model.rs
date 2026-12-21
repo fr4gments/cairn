@@ -75,24 +75,28 @@ impl SymbolKind {
         }
     }
 
-    pub fn from_str_db(s: &str) -> Self {
-        match s {
-            "fn" | "function" => SymbolKind::Function,
-            "method" => SymbolKind::Method,
-            "shader" | "shader_stage" => SymbolKind::ShaderStage,
-            "struct" => SymbolKind::Struct,
-            "class" => SymbolKind::Class,
-            "enum" => SymbolKind::Enum,
-            "trait" => SymbolKind::Trait,
-            "impl" => SymbolKind::Impl,
-            "type" | "type_alias" => SymbolKind::TypeAlias,
-            "const" => SymbolKind::Const,
-            "static" => SymbolKind::Static,
-            "binding" => SymbolKind::Binding,
-            "mod" | "module" => SymbolKind::Module,
-            "macro" => SymbolKind::Macro,
-            _ => SymbolKind::Function,
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "fn" | "function" => Some(SymbolKind::Function),
+            "method" => Some(SymbolKind::Method),
+            "shader" | "shader_stage" => Some(SymbolKind::ShaderStage),
+            "struct" => Some(SymbolKind::Struct),
+            "class" => Some(SymbolKind::Class),
+            "enum" => Some(SymbolKind::Enum),
+            "trait" => Some(SymbolKind::Trait),
+            "impl" => Some(SymbolKind::Impl),
+            "type" | "type_alias" => Some(SymbolKind::TypeAlias),
+            "const" => Some(SymbolKind::Const),
+            "static" => Some(SymbolKind::Static),
+            "binding" => Some(SymbolKind::Binding),
+            "mod" | "module" => Some(SymbolKind::Module),
+            "macro" => Some(SymbolKind::Macro),
+            _ => None,
         }
+    }
+
+    pub fn from_str_db(s: &str) -> Self {
+        Self::from_str_loose(s).unwrap_or(SymbolKind::Function)
     }
 }
 

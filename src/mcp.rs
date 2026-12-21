@@ -65,7 +65,7 @@ pub fn handle_json_rpc_line(
             "capabilities": { "tools": {} },
             "serverInfo": {
                 "name": "cairn",
-                "version": "0.1.0"
+                "version": env!("CARGO_PKG_VERSION")
             }
         })),
         "ping" => Ok(json!({})),
@@ -112,7 +112,7 @@ pub fn handle_json_rpc_line(
 fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> Result<String> {
     match name {
         "cairn_map" => {
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 500) as usize;
             query::cmd_map(db, limit)
         }
         "cairn_outline" => {
@@ -121,38 +121,44 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
         }
         "cairn_find" => {
             let q = req_str(args, "query")?;
-            let lang = args
-                .get("lang")
-                .and_then(|v| v.as_str())
-                .and_then(Language::from_str_loose);
-            let kind = args
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .map(SymbolKind::from_str_db);
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+            let lang = match args.get("lang").and_then(|v| v.as_str()) {
+                Some(s) => Some(Language::from_str_loose(s).ok_or_else(|| {
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, or python)")
+                })?),
+                None => None,
+            };
+            let kind = match args.get("kind").and_then(|v| v.as_str()) {
+                Some(s) => Some(SymbolKind::from_str_loose(s).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown kind '{s}' (expected fn, method, shader, struct, class, enum, trait, impl, type, const, static, binding, mod, or macro)"
+                    )
+                })?),
+                None => None,
+            };
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25).clamp(1, 500) as usize;
             query::cmd_find(db, q, lang, kind, limit)
         }
         "cairn_show" => {
             let target = req_str(args, "target")?;
-            let context = args.get("context").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let context = args.get("context").and_then(|v| v.as_u64()).unwrap_or(0).min(50) as u32;
             query::cmd_show(db, repo_root, target, context)
         }
         "cairn_callers" => {
             let target = req_str(args, "target")?;
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40).clamp(1, 500) as usize;
             query::cmd_callers(db, target, depth, limit)
         }
         "cairn_callees" => {
             let target = req_str(args, "target")?;
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40).clamp(1, 500) as usize;
             query::cmd_callees(db, target, depth, limit)
         }
         "cairn_impact" => {
             let target = req_str(args, "target")?;
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(60).clamp(1, 500) as usize;
             query::cmd_impact(db, target, depth, limit)
         }
         other => anyhow::bail!("unknown tool: {other}"),
@@ -321,5 +327,25 @@ mod tests {
         let call_val: Value = serde_json::from_str(&call_resp).unwrap();
         let text = call_val["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("alpha"));
+
+        let bad_lang = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cairn_find","arguments":{"query":"alpha","lang":"ts"}}}"#,
+            root,
+            &mut db,
+            false,
+        )
+        .unwrap();
+        let bad_lang_val: Value = serde_json::from_str(&bad_lang).unwrap();
+        assert_eq!(bad_lang_val["result"]["isError"], true);
+
+        let bad_kind = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cairn_find","arguments":{"query":"alpha","kind":"banane"}}}"#,
+            root,
+            &mut db,
+            false,
+        )
+        .unwrap();
+        let bad_kind_val: Value = serde_json::from_str(&bad_kind).unwrap();
+        assert_eq!(bad_kind_val["result"]["isError"], true);
     }
 }
