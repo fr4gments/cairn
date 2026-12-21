@@ -1,1 +1,325 @@
-// JSON-RPC 2.0 MCP stdio server
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use crate::db::Database;
+use crate::model::{Language, SymbolKind};
+use crate::query;
+use crate::scanner;
+
+pub fn run_mcp_server(repo_root: &Path, db: &mut Database, auto_refresh: bool) -> Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("cairn mcp: stdin read error: {err}");
+                break;
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(resp) = handle_json_rpc_line(&line, repo_root, db, auto_refresh) {
+            writeln!(out, "{resp}")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+pub fn handle_json_rpc_line(
+    line: &str,
+    repo_root: &Path,
+    db: &mut Database,
+    auto_refresh: bool,
+) -> Option<String> {
+    let req: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(err) => {
+            return Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {err}") }
+                })
+                .to_string(),
+            );
+        }
+    };
+
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    if method.starts_with("notifications/") {
+        return None;
+    }
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+
+    let result = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": "cairn",
+                "version": "0.1.0"
+            }
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+            if auto_refresh
+                && let Err(err) = scanner::scan_repo(repo_root, db, false)
+            {
+                eprintln!("cairn mcp: auto-refresh error: {err}");
+            }
+
+            match dispatch_tool(name, &args, repo_root, db) {
+                Ok(text) => Ok(json!({
+                    "content": [{ "type": "text", "text": text }]
+                })),
+                Err(err) => Ok(json!({
+                    "content": [{ "type": "text", "text": err.to_string() }],
+                    "isError": true
+                })),
+            }
+        }
+        other => Err((-32601, format!("method not found: {other}"))),
+    };
+
+    let response = match result {
+        Ok(val) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": val
+        }),
+        Err((code, message)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message }
+        }),
+    };
+    Some(response.to_string())
+}
+
+fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> Result<String> {
+    match name {
+        "cairn_map" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            query::cmd_map(db, limit)
+        }
+        "cairn_outline" => {
+            let file = req_str(args, "file")?;
+            query::cmd_outline(db, file)
+        }
+        "cairn_find" => {
+            let q = req_str(args, "query")?;
+            let lang = args
+                .get("lang")
+                .and_then(|v| v.as_str())
+                .and_then(Language::from_str_loose);
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(SymbolKind::from_str_db);
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+            query::cmd_find(db, q, lang, kind, limit)
+        }
+        "cairn_show" => {
+            let target = req_str(args, "target")?;
+            let context = args.get("context").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            query::cmd_show(db, repo_root, target, context)
+        }
+        "cairn_callers" => {
+            let target = req_str(args, "target")?;
+            let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+            query::cmd_callers(db, target, depth, limit)
+        }
+        "cairn_callees" => {
+            let target = req_str(args, "target")?;
+            let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+            query::cmd_callees(db, target, depth, limit)
+        }
+        "cairn_impact" => {
+            let target = req_str(args, "target")?;
+            let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
+            query::cmd_impact(db, target, depth, limit)
+        }
+        other => anyhow::bail!("unknown tool: {other}"),
+    }
+}
+
+fn req_str<'a>(args: &'a Value, field: &str) -> Result<&'a str> {
+    args.get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("missing required string argument '{field}'"))
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "cairn_map",
+            "description": "Compact repository overview: indexed counts, languages, top directories, and entry points.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "Max directories and entry points (default 20)." }
+                }
+            }
+        },
+        {
+            "name": "cairn_outline",
+            "description": "List symbols in a file with IDs, line ranges, kinds, and signatures.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "File path or suffix to match." }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "cairn_find",
+            "description": "Search symbols by name, qualified name, signature, doc, or file path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query." },
+                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl)." },
+                    "kind": { "type": "string", "description": "Optional symbol kind filter (fn, method, struct, shader, ...)." },
+                    "limit": { "type": "integer", "description": "Max results (default 25)." }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "cairn_show",
+            "description": "Show the exact source lines of a symbol from disk.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Symbol #id, qualified name, name, or file:name." },
+                    "context": { "type": "integer", "description": "Extra context lines before and after (default 0)." }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "cairn_callers",
+            "description": "Find incoming callers (and Rust include_str! links for WGSL files) of a symbol.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Symbol id, qualified name, name, or file:name." },
+                    "depth": { "type": "integer", "description": "BFS depth 1..=4 (default 1)." },
+                    "limit": { "type": "integer", "description": "Max edges to emit (default 40)." }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "cairn_callees",
+            "description": "Find outgoing calls/references from a symbol.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Symbol id, qualified name, name, or file:name." },
+                    "depth": { "type": "integer", "description": "BFS depth 1..=4 (default 1)." },
+                    "limit": { "type": "integer", "description": "Max edges to emit (default 40)." }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "cairn_impact",
+            "description": "Compute transitive blast radius of changing a symbol, grouped by file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Symbol id, qualified name, name, or file:name." },
+                    "depth": { "type": "integer", "description": "BFS depth 1..=4 (default 3)." },
+                    "limit": { "type": "integer", "description": "Max callers to inspect (default 60)." }
+                },
+                "required": ["target"]
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ExtractedFile, ExtractedSymbol};
+
+    #[test]
+    fn mcp_initialize_list_and_call() {
+        let mut db = Database::open_in_memory().unwrap();
+        let file = ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Function,
+                name: "alpha".to_string(),
+                qualified_name: "alpha".to_string(),
+                signature: "fn alpha()".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 2,
+            }],
+            edges: vec![],
+        };
+        db.replace_file_data("src/lib.rs", Language::Rust, 1, 10, 2, &file)
+            .unwrap();
+
+        let root = Path::new(".");
+
+        let init_resp = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            root,
+            &mut db,
+            false,
+        )
+        .unwrap();
+        let init_val: Value = serde_json::from_str(&init_resp).unwrap();
+        assert_eq!(init_val["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(init_val["result"]["serverInfo"]["name"], "cairn");
+
+        let notif_resp = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            root,
+            &mut db,
+            false,
+        );
+        assert!(notif_resp.is_none());
+
+        let list_resp = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            root,
+            &mut db,
+            false,
+        )
+        .unwrap();
+        let list_val: Value = serde_json::from_str(&list_resp).unwrap();
+        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 7);
+
+        let call_resp = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cairn_find","arguments":{"query":"alpha"}}}"#,
+            root,
+            &mut db,
+            false,
+        )
+        .unwrap();
+        let call_val: Value = serde_json::from_str(&call_resp).unwrap();
+        let text = call_val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("alpha"));
+    }
+}

@@ -1,1 +1,502 @@
-// Token-efficient query engine and compact formatters
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+
+use crate::db::Database;
+use crate::model::{Language, SymbolKind, SymbolRecord};
+
+pub fn resolve_target(db: &Database, target: &str) -> Result<SymbolRecord> {
+    let target = target.trim();
+    if target.is_empty() {
+        bail!("empty target");
+    }
+
+    // Pure digits -> symbol ID
+    if target.chars().all(|c| c.is_ascii_digit()) {
+        let id: i64 = target
+            .parse()
+            .with_context(|| format!("invalid symbol id: {target}"))?;
+        return db
+            .get_symbol_by_id(id)?
+            .with_context(|| format!("no symbol found with id #{id}"));
+    }
+
+    // Single `:` (not `::`) -> file_suffix:symbol_name
+    let matches = if let Some((file_suffix, sym_name)) = split_file_and_symbol(target) {
+        db.find_symbols_by_name(sym_name, Some(file_suffix))?
+    } else {
+        db.find_symbols_by_name(target, None)?
+    };
+
+    match matches.len() {
+        0 => bail!("no symbol found matching '{target}'"),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => {
+            let mut msg = format!(
+                "ambiguous target '{target}' ({} matches); specify #id or file:name:\n",
+                matches.len()
+            );
+            for s in matches.iter().take(12) {
+                let _ = writeln!(
+                    msg,
+                    "  #{} | {} | {}:L{}-L{} | {}",
+                    s.id,
+                    s.kind.as_str(),
+                    s.file_path,
+                    s.start_line,
+                    s.end_line,
+                    s.qualified_name
+                );
+            }
+            if matches.len() > 12 {
+                let _ = writeln!(msg, "  ... and {} more", matches.len() - 12);
+            }
+            bail!("{msg}");
+        }
+    }
+}
+
+fn split_file_and_symbol(target: &str) -> Option<(&str, &str)> {
+    if target.contains("::") {
+        return None;
+    }
+    let (lhs, rhs) = target.split_once(':')?;
+    if lhs.is_empty() || rhs.is_empty() || rhs.contains(':') {
+        return None;
+    }
+    Some((lhs, rhs))
+}
+
+pub fn cmd_map(db: &Database, limit: usize) -> Result<String> {
+    let (files, symbols, edges) = db.totals()?;
+    let mut out = String::new();
+    let _ = writeln!(out, "Index: {files} files, {symbols} symbols, {edges} edges");
+
+    let by_lang = db.counts_by_language()?;
+    if !by_lang.is_empty() {
+        out.push_str("\nLanguages:\n");
+        for (lang, fc, sc) in by_lang {
+            let _ = writeln!(out, "  {lang:<8} {fc:>5} files  {sc:>6} symbols");
+        }
+    }
+
+    let dirs = db.dir_counts(limit)?;
+    if !dirs.is_empty() {
+        out.push_str("\nTop directories:\n");
+        for (dir, fc, sc) in dirs {
+            let _ = writeln!(out, "  {dir:<40} {fc:>4} files  {sc:>6} symbols");
+        }
+    }
+
+    let entries = db.entry_points(limit)?;
+    if !entries.is_empty() {
+        out.push_str("\nEntry points:\n");
+        for s in entries {
+            let _ = writeln!(
+                out,
+                "  #{} | {} | {}:L{} | {}",
+                s.id,
+                s.kind.as_str(),
+                s.file_path,
+                s.start_line,
+                s.qualified_name
+            );
+        }
+    }
+
+    Ok(out.trim_end().to_string())
+}
+
+pub fn cmd_outline(db: &Database, path_query: &str) -> Result<String> {
+    let files = db.find_files_matching(path_query)?;
+    match files.len() {
+        0 => bail!("no indexed file matching '{path_query}'"),
+        1 => {
+            let f = &files[0];
+            let syms = db.symbols_in_file(f.id)?;
+            let mut out = String::new();
+            let _ = writeln!(out, "{} ({}, {} lines)", f.path, f.language, f.line_count);
+            for s in syms {
+                let indent = if s.parent_id.is_some() { "  " } else { "" };
+                let _ = writeln!(
+                    out,
+                    "{indent}#{}  L{}-L{}  {}  {}  | {}",
+                    s.id,
+                    s.start_line,
+                    s.end_line,
+                    s.kind.as_str(),
+                    s.name,
+                    s.signature
+                );
+            }
+            Ok(out.trim_end().to_string())
+        }
+        _ => {
+            let mut out = format!("Multiple files match '{path_query}' ({} total):\n", files.len());
+            for f in files.iter().take(10) {
+                let _ = writeln!(out, "  {} ({}, {} lines)", f.path, f.language, f.line_count);
+            }
+            if files.len() > 10 {
+                let _ = writeln!(out, "  ... and {} more", files.len() - 10);
+            }
+            Ok(out.trim_end().to_string())
+        }
+    }
+}
+
+pub fn cmd_find(
+    db: &Database,
+    query: &str,
+    lang: Option<Language>,
+    kind: Option<SymbolKind>,
+    limit: usize,
+) -> Result<String> {
+    let hits = db.search_fts(query, lang, kind, limit)?;
+    if hits.is_empty() {
+        return Ok(format!("No symbols matching '{query}'"));
+    }
+    let mut out = String::new();
+    for s in hits {
+        let _ = writeln!(
+            out,
+            "#{} | {} | {}:L{}-L{} | {} | {}",
+            s.id,
+            s.kind.as_str(),
+            s.file_path,
+            s.start_line,
+            s.end_line,
+            s.qualified_name,
+            s.signature
+        );
+    }
+    Ok(out.trim_end().to_string())
+}
+
+pub fn cmd_show(db: &Database, repo_root: &Path, target: &str, context: u32) -> Result<String> {
+    let sym = resolve_target(db, target)?;
+    let full_path = repo_root.join(&sym.file_path);
+    let content = std::fs::read_to_string(&full_path)
+        .with_context(|| format!("failed to read {}", full_path.display()))?;
+
+    let start = sym.start_line.saturating_sub(context).max(1);
+    let end = sym.end_line.saturating_add(context);
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}:L{}-L{} ({} {})",
+        sym.file_path,
+        sym.start_line,
+        sym.end_line,
+        sym.kind.as_str(),
+        sym.qualified_name
+    );
+
+    for (idx, line) in content.lines().enumerate() {
+        let line_no = (idx + 1) as u32;
+        if line_no < start {
+            continue;
+        }
+        if line_no > end {
+            break;
+        }
+        let _ = writeln!(out, "{line_no:>4} | {line}");
+    }
+
+    Ok(out.trim_end().to_string())
+}
+
+pub fn cmd_callers(db: &Database, target: &str, depth: usize, limit: usize) -> Result<String> {
+    let root = resolve_target(db, target)?;
+    let max_depth = depth.clamp(1, 4);
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Callers of #{} {} ({}:L{}):",
+        root.id, root.qualified_name, root.file_path, root.start_line
+    );
+
+    let mut visited: BTreeSet<i64> = BTreeSet::new();
+    visited.insert(root.id);
+    let mut queue: VecDeque<(SymbolRecord, usize)> = VecDeque::new();
+    queue.push_back((root.clone(), 0));
+    let mut emitted = 0usize;
+
+    while let Some((curr, d)) = queue.pop_front() {
+        if d >= max_depth || emitted >= limit {
+            continue;
+        }
+        let edges = db.incoming_edges_for_symbol(&curr)?;
+        for e in edges {
+            if emitted >= limit {
+                break;
+            }
+            let indent = "  ".repeat(d + 1);
+            let src_label = e
+                .src_qualified_name
+                .as_deref()
+                .unwrap_or("<file>");
+            let id_label = e
+                .src_symbol_id
+                .map(|id| format!("#{id} "))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{indent}<- {id_label}{src_label} ({}:L{}, {}, {})",
+                e.src_file_path,
+                e.line,
+                e.kind.as_str(),
+                e.confidence.as_str()
+            );
+            emitted += 1;
+
+            if d + 1 < max_depth
+                && let Some(src_id) = e.src_symbol_id
+                && visited.insert(src_id)
+                && let Some(src_sym) = db.get_symbol_by_id(src_id)?
+            {
+                queue.push_back((src_sym, d + 1));
+            }
+        }
+    }
+
+    if emitted == 0 {
+        out.push_str("  (none)\n");
+    }
+
+    let includes = db.incoming_includes_for_file(root.file_id)?;
+    if !includes.is_empty() {
+        out.push_str("Included by:\n");
+        for e in includes {
+            let src_label = e.src_qualified_name.as_deref().unwrap_or("<file>");
+            let _ = writeln!(
+                out,
+                "  <- {src_label} ({}:L{}, {})",
+                e.src_file_path,
+                e.line,
+                e.confidence.as_str()
+            );
+        }
+    }
+
+    Ok(out.trim_end().to_string())
+}
+
+pub fn cmd_callees(db: &Database, target: &str, depth: usize, limit: usize) -> Result<String> {
+    let root = resolve_target(db, target)?;
+    let max_depth = depth.clamp(1, 4);
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Callees of #{} {} ({}:L{}):",
+        root.id, root.qualified_name, root.file_path, root.start_line
+    );
+
+    let mut visited: BTreeSet<i64> = BTreeSet::new();
+    visited.insert(root.id);
+    let mut queue: VecDeque<(SymbolRecord, usize)> = VecDeque::new();
+    queue.push_back((root.clone(), 0));
+    let mut emitted = 0usize;
+
+    while let Some((curr, d)) = queue.pop_front() {
+        if d >= max_depth || emitted >= limit {
+            continue;
+        }
+        let edges = db.outgoing_edges_for_symbol(curr.id)?;
+        for e in edges {
+            if emitted >= limit {
+                break;
+            }
+            let indent = "  ".repeat(d + 1);
+            let dst_label = e
+                .dst_qualified_name
+                .as_deref()
+                .or(e.dst_file_path.as_deref())
+                .unwrap_or(&e.dst_name);
+            let id_label = e
+                .dst_symbol_id
+                .map(|id| format!("#{id} "))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{indent}-> {id_label}{dst_label} (L{}, {}, {})",
+                e.line,
+                e.kind.as_str(),
+                e.confidence.as_str()
+            );
+            emitted += 1;
+
+            if d + 1 < max_depth
+                && let Some(dst_id) = e.dst_symbol_id
+                && visited.insert(dst_id)
+                && let Some(dst_sym) = db.get_symbol_by_id(dst_id)?
+            {
+                queue.push_back((dst_sym, d + 1));
+            }
+        }
+    }
+
+    if emitted == 0 {
+        out.push_str("  (none)\n");
+    }
+
+    Ok(out.trim_end().to_string())
+}
+
+pub fn cmd_impact(db: &Database, target: &str, depth: usize, limit: usize) -> Result<String> {
+    let root = resolve_target(db, target)?;
+    let max_depth = depth.clamp(1, 4);
+
+    let mut visited: BTreeSet<i64> = BTreeSet::new();
+    visited.insert(root.id);
+    let mut queue: VecDeque<(SymbolRecord, usize)> = VecDeque::new();
+    queue.push_back((root.clone(), 0));
+
+    let mut affected_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut affected_file_ids: BTreeSet<i64> = BTreeSet::new();
+    affected_file_ids.insert(root.file_id);
+    let mut total_callers = 0usize;
+
+    while let Some((curr, d)) = queue.pop_front() {
+        if d >= max_depth || total_callers >= limit {
+            continue;
+        }
+        let edges = db.incoming_edges_for_symbol(&curr)?;
+        for e in edges {
+            if total_callers >= limit {
+                break;
+            }
+            let src_label = e.src_qualified_name.as_deref().unwrap_or("<file>");
+            let entry = format!(
+                "L{} {} (d={}, {})",
+                e.line,
+                src_label,
+                d + 1,
+                e.confidence.as_str()
+            );
+            affected_files
+                .entry(e.src_file_path.clone())
+                .or_default()
+                .push(entry);
+            total_callers += 1;
+
+            if let Some(src_id) = e.src_symbol_id
+                && visited.insert(src_id)
+                && let Some(src_sym) = db.get_symbol_by_id(src_id)?
+            {
+                affected_file_ids.insert(src_sym.file_id);
+                if d + 1 < max_depth {
+                    queue.push_back((src_sym, d + 1));
+                }
+            }
+        }
+    }
+
+    let mut including_lines: Vec<String> = Vec::new();
+    let mut seen_includes: BTreeSet<(String, u32)> = BTreeSet::new();
+    for fid in &affected_file_ids {
+        for e in db.incoming_includes_for_file(*fid)? {
+            if seen_includes.insert((e.src_file_path.clone(), e.line)) {
+                let dst = e.dst_file_path.as_deref().unwrap_or(&e.dst_name);
+                including_lines.push(format!("{}:L{} -> {dst}", e.src_file_path, e.line));
+            }
+        }
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Impact of #{} {} ({}:L{}, depth={}):",
+        root.id, root.qualified_name, root.file_path, root.start_line, max_depth
+    );
+
+    for (file, items) in &affected_files {
+        let _ = writeln!(out, "  {file}:");
+        for item in items {
+            let _ = writeln!(out, "    {item}");
+        }
+    }
+
+    if !including_lines.is_empty() {
+        out.push_str("  Included by (Rust -> WGSL):\n");
+        for line in including_lines {
+            let _ = writeln!(out, "    {line}");
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "Blast radius: {total_callers} callers across {} files",
+        affected_files.len()
+    );
+
+    Ok(out.trim_end().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol};
+
+    #[test]
+    fn query_formatters_work() {
+        let mut db = Database::open_in_memory().unwrap();
+        let file = ExtractedFile {
+            symbols: vec![
+                ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "helper".to_string(),
+                    qualified_name: "helper".to_string(),
+                    signature: "fn helper() -> u32".to_string(),
+                    doc: "returns 1".to_string(),
+                    start_line: 1,
+                    end_line: 3,
+                },
+                ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "main".to_string(),
+                    qualified_name: "main".to_string(),
+                    signature: "fn main()".to_string(),
+                    doc: String::new(),
+                    start_line: 5,
+                    end_line: 7,
+                },
+            ],
+            edges: vec![ExtractedEdge {
+                src_symbol_index: Some(1),
+                dst_name: "helper".to_string(),
+                kind: EdgeKind::Calls,
+                line: 6,
+            }],
+        };
+        db.replace_file_data("src/main.rs", Language::Rust, 1, 50, 7, &file)
+            .unwrap();
+        db.resolve_edges().unwrap();
+
+        let map = cmd_map(&db, 10).unwrap();
+        assert!(map.contains("Index: 1 files, 2 symbols, 1 edges"));
+        assert!(map.contains("main"));
+
+        let outline = cmd_outline(&db, "main.rs").unwrap();
+        assert!(outline.contains("src/main.rs (rust, 7 lines)"));
+        assert!(outline.contains("helper"));
+
+        let find = cmd_find(&db, "helper", Some(Language::Rust), None, 10).unwrap();
+        assert!(find.contains("fn helper() -> u32"));
+
+        let callers = cmd_callers(&db, "main.rs:helper", 2, 10).unwrap();
+        assert!(callers.contains("<- #2 main"));
+
+        let callees = cmd_callees(&db, "main", 2, 10).unwrap();
+        assert!(callees.contains("-> #1 helper"));
+
+        let impact = cmd_impact(&db, "helper", 2, 10).unwrap();
+        assert!(impact.contains("Blast radius: 1 callers across 1 files"));
+    }
+}
