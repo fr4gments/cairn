@@ -33,12 +33,16 @@ impl LanguageExtractor for PythonExtractor {
     }
 }
 
+const MAX_AST_DEPTH: usize = 256;
+
 struct WalkFrame<'tree> {
     node: Node<'tree>,
     parent_symbol_index: Option<usize>,
     current_class: Option<String>,
     enclosing_callable_index: Option<usize>,
     decorated_node: Option<Node<'tree>>,
+    depth: usize,
+    leading_doc: String,
 }
 
 struct PythonCollector<'a> {
@@ -48,8 +52,8 @@ struct PythonCollector<'a> {
 }
 
 impl<'a> PythonCollector<'a> {
-    /// Iterative AST traversal backed by an explicit heap stack so deeply nested
-    /// inputs can never trigger a call-stack overflow.
+    /// Iterative AST traversal backed by an explicit heap stack with a strict depth cap
+    /// and O(1) slice-based comment lookup (avoiding O(depth) `prev_sibling()` calls).
     fn walk_iterative<'tree>(&mut self, root: Node<'tree>) {
         let mut stack = vec![WalkFrame {
             node: root,
@@ -57,6 +61,8 @@ impl<'a> PythonCollector<'a> {
             current_class: None,
             enclosing_callable_index: None,
             decorated_node: None,
+            depth: 0,
+            leading_doc: String::new(),
         }];
 
         while let Some(frame) = stack.pop() {
@@ -65,16 +71,26 @@ impl<'a> PythonCollector<'a> {
             let current_class = frame.current_class;
             let enclosing_callable_index = frame.enclosing_callable_index;
             let decorated_node = frame.decorated_node;
+            let depth = frame.depth;
+            let leading_doc = frame.leading_doc;
+
+            if depth > MAX_AST_DEPTH {
+                continue;
+            }
 
             match node.kind() {
                 "decorated_definition" => {
-                    if let Some(def) = node.child_by_field_name("definition") {
+                    if depth < MAX_AST_DEPTH
+                        && let Some(def) = node.child_by_field_name("definition")
+                    {
                         stack.push(WalkFrame {
                             node: def,
                             parent_symbol_index,
                             current_class,
                             enclosing_callable_index,
                             decorated_node: Some(node),
+                            depth: depth + 1,
+                            leading_doc,
                         });
                     }
                     continue;
@@ -88,7 +104,8 @@ impl<'a> PythonCollector<'a> {
                             Some(outer) => format!("{outer}::{name}"),
                             None => name.clone(),
                         };
-                        let doc = extract_docstring_or_comment(node, span_node, self.source);
+                        let doc = extract_docstring(node, self.source)
+                            .unwrap_or(leading_doc);
                         let signature = extract_signature(node, decorated_node, self.source);
                         let idx = self.push_symbol(
                             span_node,
@@ -99,13 +116,17 @@ impl<'a> PythonCollector<'a> {
                             signature,
                             doc,
                         );
-                        if let Some(body) = node.child_by_field_name("body") {
+                        if depth < MAX_AST_DEPTH
+                            && let Some(body) = node.child_by_field_name("body")
+                        {
                             stack.push(WalkFrame {
                                 node: body,
                                 parent_symbol_index: Some(idx),
                                 current_class: Some(name),
                                 enclosing_callable_index: None,
                                 decorated_node: None,
+                                depth: depth + 1,
+                                leading_doc: String::new(),
                             });
                         }
                     }
@@ -128,7 +149,8 @@ impl<'a> PythonCollector<'a> {
                         } else {
                             (SymbolKind::Function, name.clone())
                         };
-                        let doc = extract_docstring_or_comment(node, span_node, self.source);
+                        let doc = extract_docstring(node, self.source)
+                            .unwrap_or(leading_doc);
                         let signature = extract_signature(node, decorated_node, self.source);
                         let idx = self.push_symbol(
                             span_node,
@@ -139,25 +161,28 @@ impl<'a> PythonCollector<'a> {
                             signature,
                             doc,
                         );
-                        if let Some(body) = node.child_by_field_name("body") {
+                        if depth < MAX_AST_DEPTH
+                            && let Some(body) = node.child_by_field_name("body")
+                        {
                             stack.push(WalkFrame {
                                 node: body,
                                 parent_symbol_index: Some(idx),
                                 current_class,
                                 enclosing_callable_index: Some(idx),
                                 decorated_node: None,
+                                depth: depth + 1,
+                                leading_doc: String::new(),
                             });
                         }
                     }
                     continue;
                 }
-                "assignment" if parent_symbol_index.is_none() => {
+                "assignment" if parent_symbol_index.is_none() && depth <= 2 => {
                     if let Some(left) = node.child_by_field_name("left")
                         && left.kind() == "identifier"
                         && let Some(name) = self.node_text(left)
                         && is_constant_name(&name)
                     {
-                        let doc = extract_leading_comments(node, self.source);
                         let signature = collapse_truncate(
                             self.source.get(node.start_byte()..node.end_byte()).unwrap_or(""),
                             140,
@@ -169,7 +194,7 @@ impl<'a> PythonCollector<'a> {
                             name.clone(),
                             name,
                             signature,
-                            doc,
+                            leading_doc,
                         );
                     }
                 }
@@ -223,15 +248,29 @@ impl<'a> PythonCollector<'a> {
                 _ => {}
             }
 
+            if depth >= MAX_AST_DEPTH {
+                continue;
+            }
             let mut cursor = node.walk();
             let children: Vec<Node> = node.children(&mut cursor).collect();
-            for child in children.into_iter().rev() {
+            for i in (0..children.len()).rev() {
+                let child = children[i];
+                let child_doc = if matches!(
+                    child.kind(),
+                    "class_definition" | "function_definition" | "decorated_definition" | "assignment"
+                ) {
+                    extract_leading_comments_from_slice(&children, i, self.source)
+                } else {
+                    String::new()
+                };
                 stack.push(WalkFrame {
                     node: child,
                     parent_symbol_index,
                     current_class: current_class.clone(),
                     enclosing_callable_index,
                     decorated_node: None,
+                    depth: depth + 1,
+                    leading_doc: child_doc,
                 });
             }
         }
@@ -329,7 +368,7 @@ fn extract_signature(def_node: Node, decorated_node: Option<Node>, source: &str)
     collapse_truncate(&parts.join(" "), 140)
 }
 
-fn extract_docstring_or_comment(def_node: Node, span_node: Node, source: &str) -> String {
+fn extract_docstring(def_node: Node, source: &str) -> Option<String> {
     if let Some(body) = def_node.child_by_field_name("body") {
         let mut cursor = body.walk();
         for child in body.children(&mut cursor) {
@@ -344,21 +383,25 @@ fn extract_docstring_or_comment(def_node: Node, span_node: Node, source: &str) -
                 let cleaned = unquote_python_string(raw);
                 let doc = collapse_truncate(&cleaned, 200);
                 if !doc.is_empty() {
-                    return doc;
+                    return Some(doc);
                 }
             }
             break;
         }
     }
-    extract_leading_comments(span_node, source)
+    None
 }
 
-fn extract_leading_comments(node: Node, source: &str) -> String {
+/// O(1)-indexed backward sibling scan over the already-collected `children` slice
+/// (avoids tree-sitter's O(depth) `prev_sibling()`).
+fn extract_leading_comments_from_slice(children: &[Node], idx: usize, source: &str) -> String {
     let mut lines = Vec::new();
-    let mut prev = node.prev_sibling();
-    let mut expected_row = node.start_position().row;
+    let mut expected_row = children[idx].start_position().row;
+    let mut j = idx;
 
-    while let Some(sib) = prev {
+    while j > 0 {
+        j -= 1;
+        let sib = children[j];
         if sib.kind() != "comment" {
             break;
         }
@@ -373,7 +416,6 @@ fn extract_leading_comments(node: Node, source: &str) -> String {
             }
         }
         expected_row = sib.start_position().row;
-        prev = sib.prev_sibling();
     }
 
     lines.reverse();
@@ -619,5 +661,17 @@ class Simulation:
         src.push('\n');
         let extracted = PythonExtractor.extract(&src).expect("extract should succeed");
         assert!(extracted.symbols.iter().any(|s| s.name == "big_sum"));
+    }
+
+    #[test]
+    fn chained_assignments_finish_quickly_without_quadratic_dos() {
+        let mut src = String::new();
+        for _ in 0..5_000 {
+            src.push_str("A=");
+        }
+        src.push_str("1\n");
+        let start = std::time::Instant::now();
+        let _extracted = PythonExtractor.extract(&src).expect("extract should succeed");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 }

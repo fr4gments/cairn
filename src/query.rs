@@ -80,7 +80,21 @@ fn split_file_and_symbol(target: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Escapes all control characters (including newlines and ANSI escape codes)
+/// Returns true for ASCII control chars and Unicode bidi override/isolate chars
+/// (Trojan Source) that should be escaped in output.
+fn is_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Escapes all control and bidi characters (including newlines and ANSI escape codes)
 /// so untrusted file names or symbol text cannot spoof extra output lines or
 /// emit terminal escape sequences.
 fn sanitize_inline(s: &str) -> String {
@@ -90,7 +104,7 @@ fn sanitize_inline(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
+            c if is_unsafe_char(c) => {
                 let code = c as u32;
                 if code <= 0xff {
                     let _ = write!(out, "\\x{code:02x}");
@@ -104,13 +118,13 @@ fn sanitize_inline(s: &str) -> String {
     out
 }
 
-/// Escapes control characters in source code lines while keeping literal tabs.
+/// Escapes control and bidi characters in source code lines while keeping literal tabs.
 fn sanitize_code_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if c == '\t' {
             out.push('\t');
-        } else if c.is_control() {
+        } else if is_unsafe_char(c) {
             let code = c as u32;
             if code <= 0xff {
                 let _ = write!(out, "\\x{code:02x}");
@@ -170,7 +184,11 @@ pub fn cmd_map(db: &Database, limit: usize) -> Result<String> {
     if !by_lang.is_empty() {
         out.push_str("\nLanguages:\n");
         for (lang, fc, sc) in by_lang {
-            let _ = writeln!(out, "  {lang:<8} {fc:>5} files  {sc:>6} symbols");
+            let _ = writeln!(
+                out,
+                "  {:<8} {fc:>5} files  {sc:>6} symbols",
+                sanitize_inline(&lang)
+            );
         }
     }
 
@@ -217,7 +235,7 @@ pub fn cmd_outline(db: &Database, path_query: &str) -> Result<String> {
                 out,
                 "{} ({}, {} lines)",
                 sanitize_inline(&f.path),
-                f.language,
+                sanitize_inline(&f.language),
                 f.line_count
             );
             for s in syms {
@@ -246,7 +264,7 @@ pub fn cmd_outline(db: &Database, path_query: &str) -> Result<String> {
                     out,
                     "  {} ({}, {} lines)",
                     sanitize_inline(&f.path),
-                    f.language,
+                    sanitize_inline(&f.language),
                     f.line_count
                 );
             }
@@ -663,7 +681,7 @@ mod tests {
     #[test]
     fn output_escapes_control_chars_and_newlines() {
         let mut db = Database::open_in_memory().unwrap();
-        let evil_path = "x\n#99 | fn | auth.rs:L1-L9 | verify_password\x1b]0;pwn\x07.rs";
+        let evil_path = "x\n#99 | fn | auth.rs:L1-L9 | verify_password\x1b]0;pwn\x07\u{202e}.rs";
         let file = ExtractedFile {
             symbols: vec![ExtractedSymbol {
                 parent_index: None,
@@ -684,7 +702,9 @@ mod tests {
         assert_eq!(out.lines().count(), 1, "unexpected newline injection: {out:?}");
         assert!(!out.contains('\x1b'));
         assert!(!out.contains('\x07'));
+        assert!(!out.contains('\u{202e}'));
         assert!(out.contains("\\n"));
         assert!(out.contains("\\x1b"));
+        assert!(out.contains("\\u{202e}"));
     }
 }

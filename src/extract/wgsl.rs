@@ -53,6 +53,8 @@ impl LanguageExtractor for WgslExtractor {
     }
 }
 
+const MAX_AST_DEPTH: usize = 256;
+
 fn collect_declarations_iterative<'a>(
     root: Node<'a>,
     source: &str,
@@ -60,135 +62,138 @@ fn collect_declarations_iterative<'a>(
     binding_names: &mut HashSet<String>,
     fn_nodes: &mut Vec<(usize, Node<'a>)>,
 ) {
-    let mut stack = Vec::new();
-    let mut cursor = root.walk();
-    let initial: Vec<Node<'a>> = root.children(&mut cursor).collect();
-    for child in initial.into_iter().rev() {
-        stack.push(child);
-    }
+    let mut stack: Vec<(Node<'a>, usize)> = vec![(root, 0)];
 
-    while let Some(child) = stack.pop() {
-        match child.kind() {
-            "function_declaration" => {
-                if let Some(name) = extract_decl_name(child, source, "fn") {
-                    let attrs = collect_attributes(child, source);
-                    let is_stage = attrs.iter().any(|a| {
-                        a.contains("@vertex") || a.contains("@fragment") || a.contains("@compute")
-                    });
-                    let kind = if is_stage {
-                        SymbolKind::ShaderStage
-                    } else {
-                        SymbolKind::Function
-                    };
-                    let signature = extract_signature(child, source, &attrs);
-                    let doc = extract_doc(child, source);
-                    let start_line = child.start_position().row as u32 + 1;
-                    let end_line = child.end_position().row as u32 + 1;
+    while let Some((container, depth)) = stack.pop() {
+        if depth > MAX_AST_DEPTH {
+            continue;
+        }
+        let mut cursor = container.walk();
+        let children: Vec<Node<'a>> = container.children(&mut cursor).collect();
 
-                    let idx = file.symbols.len();
-                    file.symbols.push(ExtractedSymbol {
-                        parent_index: None,
-                        kind,
-                        name: name.clone(),
-                        qualified_name: name,
-                        signature,
-                        doc,
-                        start_line,
-                        end_line,
-                    });
-                    fn_nodes.push((idx, child));
+        for (i, &child) in children.iter().enumerate() {
+            match child.kind() {
+                "function_declaration" => {
+                    if let Some(name) = extract_decl_name(child, source, "fn") {
+                        let attrs = collect_attributes_from_slice(&children, i, child, source);
+                        let is_stage = attrs.iter().any(|a| {
+                            a.contains("@vertex")
+                                || a.contains("@fragment")
+                                || a.contains("@compute")
+                        });
+                        let kind = if is_stage {
+                            SymbolKind::ShaderStage
+                        } else {
+                            SymbolKind::Function
+                        };
+                        let signature = extract_signature(child, source, &attrs);
+                        let doc = extract_doc_from_slice(&children, i, source);
+                        let start_line = child.start_position().row as u32 + 1;
+                        let end_line = child.end_position().row as u32 + 1;
+
+                        let idx = file.symbols.len();
+                        file.symbols.push(ExtractedSymbol {
+                            parent_index: None,
+                            kind,
+                            name: name.clone(),
+                            qualified_name: name,
+                            signature,
+                            doc,
+                            start_line,
+                            end_line,
+                        });
+                        fn_nodes.push((idx, child));
+                    }
                 }
-            }
-            "struct_declaration" => {
-                if let Some(name) = extract_decl_name(child, source, "struct") {
-                    let attrs = collect_attributes(child, source);
-                    let signature = extract_signature(child, source, &attrs);
-                    let doc = extract_doc(child, source);
-                    file.symbols.push(ExtractedSymbol {
-                        parent_index: None,
-                        kind: SymbolKind::Struct,
-                        name: name.clone(),
-                        qualified_name: name,
-                        signature,
-                        doc,
-                        start_line: child.start_position().row as u32 + 1,
-                        end_line: child.end_position().row as u32 + 1,
-                    });
+                "struct_declaration" => {
+                    if let Some(name) = extract_decl_name(child, source, "struct") {
+                        let attrs = collect_attributes_from_slice(&children, i, child, source);
+                        let signature = extract_signature(child, source, &attrs);
+                        let doc = extract_doc_from_slice(&children, i, source);
+                        file.symbols.push(ExtractedSymbol {
+                            parent_index: None,
+                            kind: SymbolKind::Struct,
+                            name: name.clone(),
+                            qualified_name: name,
+                            signature,
+                            doc,
+                            start_line: child.start_position().row as u32 + 1,
+                            end_line: child.end_position().row as u32 + 1,
+                        });
+                    }
                 }
-            }
-            "global_variable_declaration" => {
-                let attrs = collect_attributes(child, source);
-                let is_binding = attrs
-                    .iter()
-                    .any(|a| a.contains("@group") || a.contains("@binding"));
-                if let Some(name) = extract_global_var_name(child, source) {
-                    let kind = if is_binding {
-                        binding_names.insert(name.clone());
-                        SymbolKind::Binding
-                    } else {
-                        SymbolKind::Static
-                    };
-                    let signature = extract_signature(child, source, &attrs);
-                    let doc = extract_doc(child, source);
-                    file.symbols.push(ExtractedSymbol {
-                        parent_index: None,
-                        kind,
-                        name: name.clone(),
-                        qualified_name: name,
-                        signature,
-                        doc,
-                        start_line: child.start_position().row as u32 + 1,
-                        end_line: child.end_position().row as u32 + 1,
-                    });
+                "global_variable_declaration" => {
+                    let attrs = collect_attributes_from_slice(&children, i, child, source);
+                    let is_binding = attrs
+                        .iter()
+                        .any(|a| a.contains("@group") || a.contains("@binding"));
+                    if let Some(name) = extract_global_var_name(child, source) {
+                        let kind = if is_binding {
+                            binding_names.insert(name.clone());
+                            SymbolKind::Binding
+                        } else {
+                            SymbolKind::Static
+                        };
+                        let signature = extract_signature(child, source, &attrs);
+                        let doc = extract_doc_from_slice(&children, i, source);
+                        file.symbols.push(ExtractedSymbol {
+                            parent_index: None,
+                            kind,
+                            name: name.clone(),
+                            qualified_name: name,
+                            signature,
+                            doc,
+                            start_line: child.start_position().row as u32 + 1,
+                            end_line: child.end_position().row as u32 + 1,
+                        });
+                    }
                 }
-            }
-            "global_constant_declaration" | "const_declaration" | "override_declaration" => {
-                if let Some(name) = extract_decl_name(child, source, "const")
-                    .or_else(|| extract_decl_name(child, source, "let"))
-                    .or_else(|| extract_decl_name(child, source, "override"))
-                {
-                    let attrs = collect_attributes(child, source);
-                    let signature = extract_signature(child, source, &attrs);
-                    let doc = extract_doc(child, source);
-                    file.symbols.push(ExtractedSymbol {
-                        parent_index: None,
-                        kind: SymbolKind::Const,
-                        name: name.clone(),
-                        qualified_name: name,
-                        signature,
-                        doc,
-                        start_line: child.start_position().row as u32 + 1,
-                        end_line: child.end_position().row as u32 + 1,
-                    });
+                "global_constant_declaration" | "const_declaration" | "override_declaration" => {
+                    if let Some(name) = extract_decl_name(child, source, "const")
+                        .or_else(|| extract_decl_name(child, source, "let"))
+                        .or_else(|| extract_decl_name(child, source, "override"))
+                    {
+                        let attrs = collect_attributes_from_slice(&children, i, child, source);
+                        let signature = extract_signature(child, source, &attrs);
+                        let doc = extract_doc_from_slice(&children, i, source);
+                        file.symbols.push(ExtractedSymbol {
+                            parent_index: None,
+                            kind: SymbolKind::Const,
+                            name: name.clone(),
+                            qualified_name: name,
+                            signature,
+                            doc,
+                            start_line: child.start_position().row as u32 + 1,
+                            end_line: child.end_position().row as u32 + 1,
+                        });
+                    }
                 }
-            }
-            "type_alias_declaration" => {
-                if let Some(name) = extract_decl_name(child, source, "alias")
-                    .or_else(|| extract_decl_name(child, source, "type"))
-                {
-                    let attrs = collect_attributes(child, source);
-                    let signature = extract_signature(child, source, &attrs);
-                    let doc = extract_doc(child, source);
-                    file.symbols.push(ExtractedSymbol {
-                        parent_index: None,
-                        kind: SymbolKind::TypeAlias,
-                        name: name.clone(),
-                        qualified_name: name,
-                        signature,
-                        doc,
-                        start_line: child.start_position().row as u32 + 1,
-                        end_line: child.end_position().row as u32 + 1,
-                    });
+                "type_alias_declaration" => {
+                    if let Some(name) = extract_decl_name(child, source, "alias")
+                        .or_else(|| extract_decl_name(child, source, "type"))
+                    {
+                        let attrs = collect_attributes_from_slice(&children, i, child, source);
+                        let signature = extract_signature(child, source, &attrs);
+                        let doc = extract_doc_from_slice(&children, i, source);
+                        file.symbols.push(ExtractedSymbol {
+                            parent_index: None,
+                            kind: SymbolKind::TypeAlias,
+                            name: name.clone(),
+                            qualified_name: name,
+                            signature,
+                            doc,
+                            start_line: child.start_position().row as u32 + 1,
+                            end_line: child.end_position().row as u32 + 1,
+                        });
+                    }
                 }
-            }
-            "global_decl" | "translation_unit" => {
-                let mut inner_cursor = child.walk();
-                let children: Vec<Node<'a>> = child.children(&mut inner_cursor).collect();
-                for inner in children.into_iter().rev() {
-                    stack.push(inner);
+                "global_decl" | "translation_unit" => {
+                    if depth < MAX_AST_DEPTH {
+                        stack.push((child, depth + 1));
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 }
@@ -202,8 +207,11 @@ fn walk_body_iterative(
     seen_calls: &mut HashSet<(Option<usize>, String, u32)>,
     seen_uniforms: &mut HashSet<(Option<usize>, String)>,
 ) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    let mut stack = vec![(root, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_AST_DEPTH {
+            continue;
+        }
         let kind = node.kind();
 
         if kind == "type_constructor_or_function_call_expression"
@@ -240,10 +248,12 @@ fn walk_body_iterative(
             }
         }
 
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.children(&mut cursor).collect();
-        for child in children.into_iter().rev() {
-            stack.push(child);
+        if depth < MAX_AST_DEPTH {
+            let mut cursor = node.walk();
+            let children: Vec<Node> = node.children(&mut cursor).collect();
+            for child in children.into_iter().rev() {
+                stack.push((child, depth + 1));
+            }
         }
     }
 }
@@ -334,31 +344,35 @@ fn extract_var_ident(node: Node, source: &str) -> Option<String> {
     None
 }
 
-fn collect_attributes(node: Node, source: &str) -> Vec<String> {
-    let mut attrs = Vec::new();
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "attribute"
-            && let Some(text) = node_text(child, source)
-        {
-            attrs.push(collapse_ws(&text));
-        }
-    }
-
-    let mut prev = node.prev_sibling();
+fn collect_attributes_from_slice(
+    siblings: &[Node],
+    idx: usize,
+    node: Node,
+    source: &str,
+) -> Vec<String> {
     let mut prev_attrs = Vec::new();
-    while let Some(sib) = prev {
+    let mut j = idx;
+    while j > 0 {
+        j -= 1;
+        let sib = siblings[j];
         if sib.kind() == "attribute" {
             if let Some(text) = node_text(sib, source) {
                 prev_attrs.push(collapse_ws(&text));
             }
-            prev = sib.prev_sibling();
         } else {
             break;
         }
     }
     prev_attrs.reverse();
-    prev_attrs.extend(attrs);
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "attribute"
+            && let Some(text) = node_text(child, source)
+        {
+            prev_attrs.push(collapse_ws(&text));
+        }
+    }
     prev_attrs
 }
 
@@ -397,11 +411,15 @@ fn extract_signature(node: Node, source: &str, attrs: &[String]) -> String {
     truncate_chars(&combined, 140)
 }
 
-fn extract_doc(node: Node, source: &str) -> String {
+/// O(1)-indexed backward sibling scan over the already-collected `children` slice
+/// (avoids tree-sitter's O(depth) `prev_sibling()`).
+fn extract_doc_from_slice(children: &[Node], idx: usize, source: &str) -> String {
     let mut lines = Vec::new();
-    let mut cur = node.prev_sibling();
-    let mut expected_row = node.start_position().row;
-    while let Some(sib) = cur {
+    let mut expected_row = children[idx].start_position().row;
+    let mut j = idx;
+    while j > 0 {
+        j -= 1;
+        let sib = children[j];
         let sib_end_row = sib.end_position().row;
         if expected_row > sib_end_row + 1 {
             break;
@@ -425,7 +443,6 @@ fn extract_doc(node: Node, source: &str) -> String {
             _ => break,
         }
         expected_row = sib.start_position().row;
-        cur = sib.prev_sibling();
     }
     lines.reverse();
     let joined = lines

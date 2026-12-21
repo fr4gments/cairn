@@ -34,11 +34,15 @@ impl LanguageExtractor for RustExtractor {
     }
 }
 
+const MAX_AST_DEPTH: usize = 256;
+
 struct WalkFrame<'tree> {
     node: Node<'tree>,
     parent_symbol_index: Option<usize>,
     current_impl_type: Option<String>,
     enclosing_callable_index: Option<usize>,
+    depth: usize,
+    doc: String,
 }
 
 struct WalkCtx<'a> {
@@ -48,14 +52,16 @@ struct WalkCtx<'a> {
 }
 
 impl<'a> WalkCtx<'a> {
-    /// Iterative AST traversal backed by an explicit heap stack so deeply nested
-    /// inputs can never trigger a call-stack overflow.
+    /// Iterative AST traversal backed by an explicit heap stack with a strict depth cap
+    /// and O(1) slice-based doc collection (avoiding O(depth) `prev_sibling()` calls).
     fn walk_iterative<'tree>(&mut self, root: Node<'tree>) {
         let mut stack = vec![WalkFrame {
             node: root,
             parent_symbol_index: None,
             current_impl_type: None,
             enclosing_callable_index: None,
+            depth: 0,
+            doc: String::new(),
         }];
 
         while let Some(frame) = stack.pop() {
@@ -63,6 +69,12 @@ impl<'a> WalkCtx<'a> {
             let parent_symbol_index = frame.parent_symbol_index;
             let current_impl_type = frame.current_impl_type;
             let enclosing_callable_index = frame.enclosing_callable_index;
+            let depth = frame.depth;
+            let doc = frame.doc;
+
+            if depth > MAX_AST_DEPTH {
+                continue;
+            }
 
             match node.kind() {
                 "function_item" | "function_signature_item" => {
@@ -92,59 +104,72 @@ impl<'a> WalkCtx<'a> {
                             sym_kind,
                             name,
                             qualified_name,
+                            doc,
                         );
 
-                        if let Some(body) = node.child_by_field_name("body") {
+                        if depth < MAX_AST_DEPTH
+                            && let Some(body) = node.child_by_field_name("body")
+                        {
                             stack.push(WalkFrame {
                                 node: body,
                                 parent_symbol_index: Some(idx),
                                 current_impl_type,
                                 enclosing_callable_index: Some(idx),
+                                depth: depth + 1,
+                                doc: String::new(),
                             });
                         }
                         continue;
                     }
                 }
                 "struct_item" => {
-                    self.handle_simple_item(node, parent_symbol_index, SymbolKind::Struct);
+                    self.handle_simple_item(node, parent_symbol_index, SymbolKind::Struct, doc);
                     continue;
                 }
                 "enum_item" => {
-                    self.handle_simple_item(node, parent_symbol_index, SymbolKind::Enum);
+                    self.handle_simple_item(node, parent_symbol_index, SymbolKind::Enum, doc);
                     continue;
                 }
                 "type_item" => {
-                    self.handle_simple_item(node, parent_symbol_index, SymbolKind::TypeAlias);
+                    self.handle_simple_item(node, parent_symbol_index, SymbolKind::TypeAlias, doc);
                     continue;
                 }
                 "const_item" => {
                     let idx =
-                        self.handle_simple_item(node, parent_symbol_index, SymbolKind::Const);
-                    if let Some(val) = node.child_by_field_name("value") {
+                        self.handle_simple_item(node, parent_symbol_index, SymbolKind::Const, doc);
+                    if depth < MAX_AST_DEPTH
+                        && let Some(val) = node.child_by_field_name("value")
+                    {
                         stack.push(WalkFrame {
                             node: val,
                             parent_symbol_index: idx.or(parent_symbol_index),
                             current_impl_type,
                             enclosing_callable_index: idx.or(enclosing_callable_index),
+                            depth: depth + 1,
+                            doc: String::new(),
                         });
                     }
                     continue;
                 }
                 "static_item" => {
                     let idx =
-                        self.handle_simple_item(node, parent_symbol_index, SymbolKind::Static);
-                    if let Some(val) = node.child_by_field_name("value") {
+                        self.handle_simple_item(node, parent_symbol_index, SymbolKind::Static, doc);
+                    if depth < MAX_AST_DEPTH
+                        && let Some(val) = node.child_by_field_name("value")
+                    {
                         stack.push(WalkFrame {
                             node: val,
                             parent_symbol_index: idx.or(parent_symbol_index),
                             current_impl_type,
                             enclosing_callable_index: idx.or(enclosing_callable_index),
+                            depth: depth + 1,
+                            doc: String::new(),
                         });
                     }
                     continue;
                 }
                 "macro_definition" => {
-                    self.handle_simple_item(node, parent_symbol_index, SymbolKind::Macro);
+                    self.handle_simple_item(node, parent_symbol_index, SymbolKind::Macro, doc);
                     continue;
                 }
                 "trait_item" => {
@@ -159,13 +184,18 @@ impl<'a> WalkCtx<'a> {
                             SymbolKind::Trait,
                             name.clone(),
                             name.clone(),
+                            doc,
                         );
-                        if let Some(body) = node.child_by_field_name("body") {
+                        if depth < MAX_AST_DEPTH
+                            && let Some(body) = node.child_by_field_name("body")
+                        {
                             stack.push(WalkFrame {
                                 node: body,
                                 parent_symbol_index: Some(idx),
                                 current_impl_type: Some(name),
                                 enclosing_callable_index: None,
+                                depth: depth + 1,
+                                doc: String::new(),
                             });
                         }
                         continue;
@@ -183,13 +213,18 @@ impl<'a> WalkCtx<'a> {
                             SymbolKind::Module,
                             name.clone(),
                             name,
+                            doc,
                         );
-                        if let Some(body) = node.child_by_field_name("body") {
+                        if depth < MAX_AST_DEPTH
+                            && let Some(body) = node.child_by_field_name("body")
+                        {
                             stack.push(WalkFrame {
                                 node: body,
                                 parent_symbol_index: Some(idx),
                                 current_impl_type: None,
                                 enclosing_callable_index: None,
+                                depth: depth + 1,
+                                doc: String::new(),
                             });
                         }
                         continue;
@@ -218,6 +253,7 @@ impl<'a> WalkCtx<'a> {
                             SymbolKind::Impl,
                             impl_label.clone(),
                             impl_label,
+                            doc,
                         ))
                     } else {
                         parent_symbol_index
@@ -229,12 +265,16 @@ impl<'a> WalkCtx<'a> {
                         Some(base_type)
                     };
 
-                    if let Some(body) = node.child_by_field_name("body") {
+                    if depth < MAX_AST_DEPTH
+                        && let Some(body) = node.child_by_field_name("body")
+                    {
                         stack.push(WalkFrame {
                             node: body,
                             parent_symbol_index: idx,
                             current_impl_type: next_impl_type,
                             enclosing_callable_index: None,
+                            depth: depth + 1,
+                            doc: String::new(),
                         });
                     }
                     continue;
@@ -320,14 +360,25 @@ impl<'a> WalkCtx<'a> {
                 _ => {}
             }
 
+            if depth >= MAX_AST_DEPTH {
+                continue;
+            }
             let mut cursor = node.walk();
             let children: Vec<Node> = node.children(&mut cursor).collect();
-            for child in children.into_iter().rev() {
+            for i in (0..children.len()).rev() {
+                let child = children[i];
+                let child_doc = if is_rust_doc_target(child.kind()) {
+                    extract_doc_from_slice(&children, i, self.source)
+                } else {
+                    String::new()
+                };
                 stack.push(WalkFrame {
                     node: child,
                     parent_symbol_index,
                     current_impl_type: current_impl_type.clone(),
                     enclosing_callable_index,
+                    depth: depth + 1,
+                    doc: child_doc,
                 });
             }
         }
@@ -338,6 +389,7 @@ impl<'a> WalkCtx<'a> {
         node: Node,
         parent_symbol_index: Option<usize>,
         sym_kind: SymbolKind,
+        doc: String,
     ) -> Option<usize> {
         let name = node
             .child_by_field_name("name")
@@ -345,7 +397,7 @@ impl<'a> WalkCtx<'a> {
         if name.is_empty() {
             return None;
         }
-        Some(self.push_symbol(node, parent_symbol_index, sym_kind, name.clone(), name))
+        Some(self.push_symbol(node, parent_symbol_index, sym_kind, name.clone(), name, doc))
     }
 
     fn push_symbol(
@@ -355,11 +407,11 @@ impl<'a> WalkCtx<'a> {
         kind: SymbolKind,
         name: String,
         qualified_name: String,
+        doc: String,
     ) -> usize {
         let start_line = node.start_position().row as u32 + 1;
         let end_line = node.end_position().row as u32 + 1;
         let signature = extract_signature(node, self.source);
-        let doc = extract_doc(node, self.source);
 
         let idx = self.file.symbols.len();
         self.file.symbols.push(ExtractedSymbol {
@@ -423,38 +475,49 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
-    /// Finds the first string literal that is a direct argument inside a macro `token_tree`,
-    /// skipping nested macro invocations such as `env!("CARGO_MANIFEST_DIR")`.
+    /// Finds the first string literal argument inside a macro `token_tree`,
+    /// handling `concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/a.wgsl")` cleanly
+    /// without emitting `CARGO_MANIFEST_DIR`.
     fn find_first_direct_string_literal(&self, root_tt: Node) -> Option<String> {
-        let mut stack = vec![root_tt];
-        while let Some(node) = stack.pop() {
-            let mut cursor = node.walk();
-            let children: Vec<Node> = node.children(&mut cursor).collect();
-            let mut i = 0;
-            while i < children.len() {
-                let ch = children[i];
-                // Skip nested macro calls like `env!("CARGO_MANIFEST_DIR")`.
-                if ch.kind() == "identifier"
-                    && i + 2 < children.len()
-                    && children[i + 1].kind() == "!"
-                    && children[i + 2].kind() == "token_tree"
-                {
-                    i += 3;
-                    continue;
-                }
-                if ch.kind() == "string_literal" || ch.kind() == "raw_string_literal" {
-                    if let Some(raw) = self.node_text(ch)
-                        && let Some(unquoted) = unquote_rust_string(&raw)
-                    {
-                        return Some(unquoted);
+        let mut cursor = root_tt.walk();
+        let children: Vec<Node> = root_tt.children(&mut cursor).collect();
+        let mut i = 0;
+        let mut skipped_env = false;
+        let mut parts: Vec<String> = Vec::new();
+        while i < children.len() {
+            let ch = children[i];
+            if ch.kind() == "identifier"
+                && i + 2 < children.len()
+                && children[i + 1].kind() == "!"
+                && children[i + 2].kind() == "token_tree"
+            {
+                let mname = self.node_text(ch).unwrap_or_default();
+                if mname == "concat" {
+                    if let Some(joined) = self.find_first_direct_string_literal(children[i + 2]) {
+                        return Some(joined);
                     }
-                } else if ch.kind() == "token_tree" {
-                    stack.push(ch);
+                } else if mname == "env" {
+                    skipped_env = true;
                 }
-                i += 1;
+                i += 3;
+                continue;
             }
+            if (ch.kind() == "string_literal" || ch.kind() == "raw_string_literal")
+                && let Some(raw) = self.node_text(ch)
+                && let Some(unquoted) = unquote_rust_string(&raw)
+            {
+                parts.push(unquoted);
+            }
+            i += 1;
         }
-        None
+        if parts.is_empty() {
+            return None;
+        }
+        let mut joined = parts.join("");
+        if skipped_env && let Some(stripped) = joined.strip_prefix('/') {
+            joined = stripped.to_string();
+        }
+        Some(joined)
     }
 
     /// Heuristic extraction of function/method calls hidden inside raw macro token trees
@@ -544,10 +607,31 @@ fn extract_signature(node: Node, source: &str) -> String {
     truncate_chars(&collapsed, 140)
 }
 
-fn extract_doc(node: Node, source: &str) -> String {
+fn is_rust_doc_target(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_item"
+            | "function_signature_item"
+            | "struct_item"
+            | "enum_item"
+            | "type_item"
+            | "const_item"
+            | "static_item"
+            | "macro_definition"
+            | "trait_item"
+            | "mod_item"
+            | "impl_item"
+    )
+}
+
+/// O(1)-indexed sibling backward scan over the already-collected `children` slice
+/// (avoids tree-sitter's O(depth) `prev_sibling()`).
+fn extract_doc_from_slice(children: &[Node], idx: usize, source: &str) -> String {
     let mut lines = Vec::new();
-    let mut cur = node.prev_sibling();
-    while let Some(sib) = cur {
+    let mut j = idx;
+    while j > 0 {
+        j -= 1;
+        let sib = children[j];
         match sib.kind() {
             "line_comment" => {
                 if let Some(text) = source.get(sib.start_byte()..sib.end_byte()) {
@@ -569,7 +653,6 @@ fn extract_doc(node: Node, source: &str) -> String {
             }
             _ => break,
         }
-        cur = sib.prev_sibling();
     }
     lines.reverse();
     let joined = lines
@@ -879,7 +962,7 @@ pub const FORWARD_SOURCE: &str = concat!(
     }
 
     #[test]
-    fn ignores_env_macro_in_include_str() {
+    fn resolves_env_concat_in_include_str() {
         let src = r#"
 const S: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/a.wgsl"));
 "#;
@@ -890,7 +973,23 @@ const S: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/a.wgs
             .filter(|e| e.kind == EdgeKind::IncludesFile)
             .map(|e| e.dst_name.as_str())
             .collect();
-        assert!(!includes.contains(&"CARGO_MANIFEST_DIR"));
+        assert_eq!(includes, vec!["shaders/a.wgsl"]);
+    }
+
+    #[test]
+    fn deeply_nested_functions_finish_quickly_without_quadratic_dos() {
+        let depth = 5_000;
+        let mut src = String::with_capacity(depth * 8);
+        for _ in 0..depth {
+            src.push_str("fn a(){");
+        }
+        for _ in 0..depth {
+            src.push('}');
+        }
+        let start = std::time::Instant::now();
+        let extracted = RustExtractor.extract(&src).expect("extract should succeed");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!extracted.symbols.is_empty());
     }
 
     #[test]

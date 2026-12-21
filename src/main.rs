@@ -98,7 +98,10 @@ fn main() -> Result<()> {
         );
     }
     let repo_root = cli.repo.canonicalize()?;
-    let db_path = cli.db.unwrap_or_else(|| default_db_path(&repo_root));
+    let db_path = match cli.db {
+        Some(p) => p,
+        None => default_db_path(&repo_root)?,
+    };
     let mut db = Database::open(&db_path)?;
 
     match cli.command {

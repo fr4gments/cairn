@@ -24,35 +24,64 @@ pub struct PendingFileUpdate {
 
 /// Returns the default per-repository SQLite index path outside the repository:
 /// `$XDG_CACHE_HOME/cairn/<hash32>.db` (or `~/.cache/cairn/<hash32>.db`).
-pub fn default_db_path(repo_root: &Path) -> PathBuf {
-    let base = default_cache_dir();
-    let hash = hash_128_hex(&repo_root.to_string_lossy());
-    base.join(format!("{hash}.db"))
+/// Canonicalizes the base env directory so OS symlinks like `/home -> var/home`
+/// or macOS `/var -> /private/var` work while still keeping strict symlink checks
+/// on `cairn/` and the database file itself.
+pub fn default_db_path(repo_root: &Path) -> Result<PathBuf> {
+    let base = resolve_cache_dir()?;
+    let hash = hash_128_hex(path_raw_bytes(repo_root));
+    Ok(base.join(format!("{hash}.db")))
 }
 
-fn default_cache_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+fn resolve_cache_dir() -> Result<PathBuf> {
+    let base = if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
         && !xdg.is_empty()
     {
-        return PathBuf::from(xdg).join("cairn");
-    }
-    if let Some(home) = std::env::var_os("HOME")
+        PathBuf::from(xdg)
+    } else if let Some(home) = std::env::var_os("HOME")
         && !home.is_empty()
     {
-        return PathBuf::from(home).join(".cache").join("cairn");
+        PathBuf::from(home).join(".cache")
+    } else {
+        bail!("neither XDG_CACHE_HOME nor HOME is set; pass --db explicitly");
+    };
+
+    cache_dir_from_base(&base)
+}
+
+fn cache_dir_from_base(base: &Path) -> Result<PathBuf> {
+    if !base.exists() {
+        std::fs::create_dir_all(base)
+            .with_context(|| format!("failed to create cache base {}", base.display()))?;
     }
-    std::env::temp_dir().join("cairn-cache")
+    let canon_base = base
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize cache base {}", base.display()))?;
+    Ok(canon_base.join("cairn"))
+}
+
+#[cfg(unix)]
+fn path_raw_bytes(path: &Path) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes()
+}
+
+#[cfg(not(unix))]
+fn path_raw_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
 }
 
 /// Deterministic 128-bit hex digest (two independently seeded FNV-1a 64-bit hashes).
-fn hash_128_hex(input: &str) -> String {
+fn hash_128_hex(bytes: impl AsRef<[u8]>) -> String {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    for b in input.as_bytes() {
+    for b in bytes.as_ref() {
         h1 ^= *b as u64;
         h1 = h1.wrapping_mul(0x0100_0000_01b3);
         h2 ^= (*b as u64).rotate_left(3);
-        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        h2 = h2
+            .wrapping_mul(0x0000_0100_0000_01b3)
+            .wrapping_add(0x9e37_79b9_7f4a_7c15);
     }
     format!("{h1:016x}{h2:016x}")
 }
@@ -86,7 +115,8 @@ impl Database {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to secure permissions on {}", db_path.display()))?;
         }
 
         let mut db = Self { conn };
@@ -134,36 +164,28 @@ impl Database {
     }
 
     fn init_schema(&mut self) -> Result<()> {
+        // Fast read-only check so readers never block on a write lock (BEGIN IMMEDIATE)
+        // when the schema is already initialized at the expected version.
+        if schema_is_current(&self.conn)? {
+            return Ok(());
+        }
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if schema_is_current(&tx)? {
+            tx.commit()?;
+            return Ok(());
+        }
 
         let has_files: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files')",
             [],
             |r| r.get(0),
         )?;
-        let current_version: Option<String> = if has_files {
-            let has_meta: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
-                [],
-                |r| r.get(0),
-            )?;
-            if has_meta {
-                tx.query_row(
-                    "SELECT value FROM meta WHERE key = 'schema_version'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?
-            } else {
-                None
-            }
-        } else {
-            None
-        };
 
-        if has_files && current_version.as_deref() != Some(SCHEMA_VERSION) {
+        if has_files {
             tx.execute_batch(
                 "DROP TABLE IF EXISTS symbols_fts;
                  DROP TABLE IF EXISTS edges;
@@ -704,28 +726,58 @@ impl Database {
     }
 }
 
-fn ensure_safe_directory(dir: &Path) -> Result<()> {
-    // Reject symlinks anywhere along existing prefixes of `dir`.
-    let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        cur.push(comp);
-        if let Ok(meta) = std::fs::symlink_metadata(&cur)
-            && meta.file_type().is_symlink()
-        {
-            bail!("refusing to use symlink directory: {}", cur.display());
-        }
+fn schema_is_current(conn: &Connection) -> Result<bool> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(false);
     }
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(version.as_deref() == Some(SCHEMA_VERSION))
+}
 
-    if !dir.exists() {
+fn ensure_safe_directory(dir: &Path) -> Result<()> {
+    // Reject a symlink at `dir` itself (e.g. a planted `.cairn` or `cairn` symlink),
+    // while allowing OS-level symlinks in ancestor paths like `/home -> var/home`
+    // (Fedora Atomic) or `/var -> /private/var` (macOS).
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            bail!("refusing to use symlink directory: {}", dir.display());
+        }
+        if !meta.is_dir() {
+            bail!("database parent path is not a directory: {}", dir.display());
+        }
+    } else {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create db directory {}", dir.display()))?;
+        let meta = std::fs::symlink_metadata(dir)
+            .with_context(|| format!("failed to stat db directory {}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            bail!("refusing to use symlink directory: {}", dir.display());
+        }
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if dir == default_cache_dir() {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        if let Ok(default_dir) = resolve_cache_dir()
+            && dir == default_dir
+        {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("failed to secure permissions on {}", dir.display()))?;
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.permissions().mode() & 0o077 != 0 {
+                bail!("cache directory permissions are too permissive: {}", dir.display());
+            }
         }
     }
 
@@ -1587,9 +1639,77 @@ mod tests {
     #[test]
     fn default_db_path_is_outside_repo_and_deterministic() {
         let repo = Path::new("/tmp/my-test-repo");
-        let p1 = default_db_path(repo);
-        let p2 = default_db_path(repo);
+        let p1 = default_db_path(repo).unwrap();
+        let p2 = default_db_path(repo).unwrap();
         assert_eq!(p1, p2);
         assert!(!p1.starts_with(repo));
+    }
+
+    #[test]
+    fn readers_do_not_block_behind_writer() {
+        let dir = std::env::temp_dir().join(format!("cairn-read-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("index.db");
+
+        // Initialize DB and insert 1 file.
+        {
+            let mut db = Database::open(&db_path).unwrap();
+            let f = ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "alpha", "alpha", 1, 2)],
+                edges: vec![],
+            };
+            db.replace_file_data("src/lib.rs", Language::Rust, 1, 10, 2, &f)
+                .unwrap();
+        }
+
+        // Hold an IMMEDIATE write lock on connection 1.
+        let writer = Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        // Connection 2 must open and read immediately without blocking on init_schema.
+        let start = std::time::Instant::now();
+        let reader = Database::open(&db_path).unwrap();
+        assert_eq!(reader.totals().unwrap().0, 1);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "reader blocked behind writer for {:?}",
+            start.elapsed()
+        );
+
+        let _ = writer.execute_batch("ROLLBACK;");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ancestor_parent_works_and_raw_bytes_do_not_collide() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        // Distinct non-UTF-8 paths must hash to different filenames.
+        let a = PathBuf::from(OsString::from_vec(vec![b'/', b'r', 0xff]));
+        let b = PathBuf::from(OsString::from_vec(vec![b'/', b'r', 0xfe]));
+        assert_ne!(hash_128_hex(path_raw_bytes(&a)), hash_128_hex(path_raw_bytes(&b)));
+
+        // Symlinked ancestor directory (like /home -> /var/home) must be allowed,
+        // while the leaf DB directory or DB file being a symlink is still refused.
+        let dir = std::env::temp_dir().join(format!("cairn-sym-anc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real_base = dir.join("real_base");
+        std::fs::create_dir_all(&real_base).unwrap();
+        let link_base = dir.join("link_base");
+        std::os::unix::fs::symlink(&real_base, &link_base).unwrap();
+
+        let cache_dir = cache_dir_from_base(&link_base).unwrap();
+        let db_path = cache_dir.join("index.db");
+        let db = Database::open(&db_path).unwrap();
+        assert_eq!(db.totals().unwrap().0, 0);
+
+        let leaf_link = dir.join("leaf_link");
+        std::os::unix::fs::symlink(&real_base, &leaf_link).unwrap();
+        assert!(Database::open(&leaf_link.join("index.db")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

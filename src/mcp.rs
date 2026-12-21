@@ -81,6 +81,17 @@ pub fn handle_json_rpc_line(
         }
     };
 
+    if !req.is_object() {
+        return Some(
+            json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "invalid request: expected JSON object" }
+            })
+            .to_string(),
+        );
+    }
+
     // Per JSON-RPC 2.0, messages without an `id` field are notifications
     // and MUST NOT receive a response.
     let id = req.get("id")?.clone();
@@ -419,5 +430,14 @@ mod tests {
         let bad_utf8 = handle_json_rpc_bytes(b"\xff\xfe\n", root, &mut db, false).unwrap();
         let bad_utf8_val: Value = serde_json::from_str(&bad_utf8).unwrap();
         assert_eq!(bad_utf8_val["error"]["code"], -32700);
+
+        // Non-object JSON-RPC messages (scalars, arrays/batches) must return -32600.
+        let scalar = handle_json_rpc_line("42", root, &mut db, false).unwrap();
+        let scalar_val: Value = serde_json::from_str(&scalar).unwrap();
+        assert_eq!(scalar_val["error"]["code"], -32600);
+
+        let arr = handle_json_rpc_line("[1, 2]", root, &mut db, false).unwrap();
+        let arr_val: Value = serde_json::from_str(&arr).unwrap();
+        assert_eq!(arr_val["error"]["code"], -32600);
     }
 }
