@@ -1,0 +1,21 @@
+[package]
+name = "cairn"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight SQLite code-graph and symbol index for AI coding agents (CLI + MCP)"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ignore = "0.4"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-wgsl-bevy = "0.1.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
