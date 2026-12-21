@@ -19,16 +19,17 @@ Supported languages:
 Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
 - C/C++, JavaScript/TypeScript, HTML/CSS, Assembly.
 
-## Benchmarks (v0.2.0)
+## Benchmarks (v0.3.0)
 
-Single native release binary: **8.3 MB** (no runtime, no background daemon).
+Single native release binary: **8.4 MB** (no runtime, no background daemon).
 
-Measured on Linux x86-64 (release build, median of 3 runs for incremental updates, warm checks, and queries):
+Measured on Linux x86-64 (release build, median of 3–5 runs for cold scans, incremental updates, warm checks, and `--no-refresh` queries):
 
-| Workload | Cold scan | Single-file edit (incremental) | Warm no-change check | Query (`find` / `callers` / `impact`) | Index size |
+| Workload | Cold scan | Single-file edit (incremental) | Warm no-change check | Query (`find` / `callers` / `impact` / `explore`) | Index size |
 |---|---:|---:|---:|---:|---:|
 | **4,000 Rust files** (40,000 call edges) | **591 ms** | **16.9 ms** | **16.1 ms** | **2.2 – 3.4 ms** | **6.1 MB** |
-| **303 mixed files** (226 Rust, 66 WGSL, 11 Python — 6,857 symbols, 35,865 edges) | **901 ms** | **17.9 ms** | **4 ms** | — | **7.6 MB** |
+| **303 mixed files** (226 Rust, 66 WGSL, 11 Python — 6,857 symbols, 35,865 edges) | **901 ms** | **17.9 ms** | **4.0 ms** | — | **7.6 MB** |
+| **293 mixed files** (284 Python, 9 Rust — 4,079 symbols, 20,485 edges) | **539 ms** | **27.1 ms** *(3,231-line file)* | **6.2 ms** | **2.1 – 3.3 ms** (`hotspots`: **16.7 ms**) | **5.2 MB** |
 
 ## Install
 
