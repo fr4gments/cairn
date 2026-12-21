@@ -9,7 +9,7 @@ Instead of burning thousands of tokens reading entire 1,000+ line source files j
 - **Cross-file Rust ↔ WGSL linking** — resolves `include_str!`, `include_bytes!`, `include!` (including nested calls inside `concat!(...)`) and links WGSL calls across concatenated shader modules.
 - **Dual interface** — compact plain-text CLI and stdio JSON-RPC 2.0 **MCP server** sharing the same query engine.
 
-## Status (v0.2)
+## Status (v0.3)
 
 Supported languages:
 - **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting), `use` imports, and `include_*!` links.
@@ -66,6 +66,14 @@ cairn --repo /path/to/repo callees cliff
 
 # Transitive blast radius grouped by file
 cairn --repo /path/to/repo impact painted_incidence
+
+# Coupling and size hotspots (fan-in, fan-out, line count) plus largest files
+cairn --repo /path/to/repo hotspots
+cairn --repo /path/to/repo hotspots --by fan-in --lang wgsl --limit 10
+
+# Single-shot line-budgeted context pack (search + exact source + 1-hop graph)
+cairn --repo /path/to/repo explore "wet surface"
+cairn --repo /path/to/repo explore peint.wgsl:painted_incidence --max-lines 80
 ```
 
 All query commands automatically refresh changed files before running (pass `--no-refresh` to skip).
@@ -86,7 +94,7 @@ Before executing a query, `cairn` compares each file's `(mtime, size)` against i
 
 ## MCP Server Setup
 
-Run `cairn` as a stdio MCP server exposing 7 tools (`cairn_map`, `cairn_outline`, `cairn_find`, `cairn_show`, `cairn_callers`, `cairn_callees`, `cairn_impact`):
+Run `cairn` as a stdio MCP server exposing 9 tools (`cairn_map`, `cairn_outline`, `cairn_find`, `cairn_show`, `cairn_callers`, `cairn_callees`, `cairn_impact`, `cairn_hotspots`, `cairn_explore`):
 
 ```json
 {
@@ -104,9 +112,11 @@ Run `cairn` as a stdio MCP server exposing 7 tools (`cairn_map`, `cairn_outline`
 ```text
 Code navigation: `cairn` is installed globally with a SQLite index stored outside the repo that refreshes automatically on every query (no manual scan needed).
 Before reading large `.rs`, `.wgsl`, or `.py` files, locate symbols and dependencies with:
+- `cairn explore "<query>"` (single-shot context pack: search + exact source + 1-hop callers/callees/includes, strictly line-budgeted)
 - `cairn find <query>` / `cairn outline <file>`
 - `cairn show <file:symbol>` (reads only the symbol's exact lines; prefer `file:symbol` over `#id`)
 - `cairn callers <symbol>` / `cairn callees <symbol>` / `cairn impact <symbol>`
+- `cairn hotspots [--by score|fan-in|fan-out|size]` (coupling and size radar)
 ```
 
 ## Adding a New Language

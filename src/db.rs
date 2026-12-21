@@ -6,7 +6,8 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::model::{
-    Confidence, EdgeKind, EdgeRecord, ExtractedFile, FileMeta, Language, SymbolKind, SymbolRecord,
+    Confidence, EdgeKind, EdgeRecord, ExtractedFile, FileHotspotRecord, FileMeta, HotspotRecord,
+    HotspotSort, Language, SymbolKind, SymbolRecord,
 };
 
 const SCHEMA_VERSION: &str = "3";
@@ -641,6 +642,23 @@ impl Database {
         self.search_like(query, lang, kind, limit)
     }
 
+    pub fn search_fts_relaxed(
+        &self,
+        query: &str,
+        lang: Option<Language>,
+        kind: Option<SymbolKind>,
+        limit: usize,
+    ) -> Result<Vec<SymbolRecord>> {
+        let strict = self.search_fts(query, lang, kind, limit)?;
+        if !strict.is_empty() {
+            return Ok(strict);
+        }
+        if let Some(or_q) = build_fts_or_query(query) {
+            return self.search_fts_raw(&or_q, lang, kind, limit);
+        }
+        Ok(Vec::new())
+    }
+
     fn search_fts_raw(
         &self,
         fts_query: &str,
@@ -829,6 +847,105 @@ impl Database {
              ORDER BY e.line ASC, e.id ASC",
         )?;
         let rows = stmt.query_map(params![file_id], map_edge_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn symbol_hotspots(
+        &self,
+        lang: Option<Language>,
+        sort_by: HotspotSort,
+        limit: usize,
+    ) -> Result<Vec<HotspotRecord>> {
+        let order_clause = match sort_by {
+            HotspotSort::Score => {
+                "score DESC, fi_cnt DESC, fo_cnt DESC, line_span DESC, f.path ASC, s.start_line ASC"
+            }
+            HotspotSort::FanIn => "fi_cnt DESC, score DESC, f.path ASC, s.start_line ASC",
+            HotspotSort::FanOut => "fo_cnt DESC, score DESC, f.path ASC, s.start_line ASC",
+            HotspotSort::Size => "line_span DESC, score DESC, f.path ASC, s.start_line ASC",
+        };
+        let sql = format!(
+            "WITH fan_in AS (
+                 SELECT dst_symbol_id AS sym_id,
+                        COUNT(DISTINCT COALESCE(src_symbol_id, -src_file_id)) AS cnt
+                 FROM edges
+                 WHERE dst_symbol_id IS NOT NULL
+                   AND kind IN ('calls', 'reads_uniform')
+                   AND (src_symbol_id IS NULL OR src_symbol_id != dst_symbol_id)
+                 GROUP BY dst_symbol_id
+             ),
+             fan_out AS (
+                 SELECT src_symbol_id AS sym_id,
+                        COUNT(DISTINCT COALESCE(CAST(dst_symbol_id AS TEXT), 'n:' || dst_name)) AS cnt
+                 FROM edges
+                 WHERE src_symbol_id IS NOT NULL
+                   AND kind IN ('calls', 'reads_uniform')
+                   AND (dst_symbol_id IS NULL OR dst_symbol_id != src_symbol_id)
+                 GROUP BY src_symbol_id
+             )
+             SELECT s.id, s.file_id, f.path, f.language, s.parent_id, s.kind, s.name,
+                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line,
+                    COALESCE(fi.cnt, 0) AS fi_cnt,
+                    COALESCE(fo.cnt, 0) AS fo_cnt,
+                    MAX(1, s.end_line - s.start_line + 1) AS line_span,
+                    (COALESCE(fi.cnt, 0) * 3 + COALESCE(fo.cnt, 0) * 2 + (MAX(1, s.end_line - s.start_line + 1) / 15)) AS score
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id
+             LEFT JOIN fan_in fi ON fi.sym_id = s.id
+             LEFT JOIN fan_out fo ON fo.sym_id = s.id
+             WHERE s.kind IN ('fn', 'method', 'shader')
+               AND (?1 IS NULL OR f.language = ?1)
+             ORDER BY {order_clause}
+             LIMIT ?2"
+        );
+        let lang_str = lang.map(|l| l.as_str().to_string());
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![lang_str, limit as i64], |row| {
+            Ok(HotspotRecord {
+                symbol: map_symbol_row(row)?,
+                fan_in: row.get::<_, i64>(12)? as usize,
+                fan_out: row.get::<_, i64>(13)? as usize,
+                lines: row.get::<_, i64>(14)? as u32,
+                score: row.get::<_, i64>(15)? as u64,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn file_hotspots(
+        &self,
+        lang: Option<Language>,
+        limit: usize,
+    ) -> Result<Vec<FileHotspotRecord>> {
+        let lang_str = lang.map(|l| l.as_str().to_string());
+        let mut stmt = self.conn.prepare(
+            "WITH sym_counts AS (
+                 SELECT file_id, COUNT(*) AS cnt FROM symbols GROUP BY file_id
+             ),
+             edge_counts AS (
+                 SELECT src_file_id AS file_id, COUNT(*) AS cnt FROM edges GROUP BY src_file_id
+             )
+             SELECT f.path, f.language, f.line_count,
+                    COALESCE(sc.cnt, 0) AS symbol_cnt,
+                    COALESCE(ec.cnt, 0) AS edge_cnt
+             FROM files f
+             LEFT JOIN sym_counts sc ON sc.file_id = f.id
+             LEFT JOIN edge_counts ec ON ec.file_id = f.id
+             WHERE (?1 IS NULL OR f.language = ?1)
+             ORDER BY f.line_count DESC, edge_cnt DESC, f.path ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![lang_str, limit as i64], |row| {
+            Ok(FileHotspotRecord {
+                path: row.get(0)?,
+                language: row.get(1)?,
+                line_count: row.get(2)?,
+                symbol_count: row.get::<_, i64>(3)? as usize,
+                edge_count: row.get::<_, i64>(4)? as usize,
+            })
+        })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
@@ -1413,6 +1530,19 @@ fn build_fts_query(query: &str) -> Option<String> {
         None
     } else {
         Some(tokens.join(" AND "))
+    }
+}
+
+fn build_fts_or_query(query: &str) -> Option<String> {
+    let tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{tok}\"*"))
+        .collect();
+    if tokens.len() <= 1 {
+        None
+    } else {
+        Some(tokens.join(" OR "))
     }
 }
 

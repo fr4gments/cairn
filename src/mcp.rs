@@ -5,7 +5,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::db::Database;
-use crate::model::{Language, SymbolKind};
+use crate::model::{HotspotSort, Language, SymbolKind};
 use crate::query;
 use crate::scanner;
 
@@ -164,6 +164,8 @@ fn is_known_tool(name: &str) -> bool {
             | "cairn_callers"
             | "cairn_callees"
             | "cairn_impact"
+            | "cairn_hotspots"
+            | "cairn_explore"
     )
 }
 
@@ -218,6 +220,46 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(60).clamp(1, 500) as usize;
             query::cmd_impact(db, target, depth, limit)
+        }
+        "cairn_hotspots" => {
+            let lang = match args.get("lang").and_then(|v| v.as_str()) {
+                Some(s) => Some(Language::from_str_loose(s).ok_or_else(|| {
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, or python)")
+                })?),
+                None => None,
+            };
+            let by_str = args.get("by").and_then(|v| v.as_str()).unwrap_or("score");
+            let sort_by = HotspotSort::from_str_loose(by_str).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown sort key '{by_str}' (expected score, fan-in, fan-out, or size)"
+                )
+            })?;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15)
+                .clamp(1, 200) as usize;
+            query::cmd_hotspots(db, lang, sort_by, limit)
+        }
+        "cairn_explore" => {
+            let q = req_str(args, "query")?;
+            let lang = match args.get("lang").and_then(|v| v.as_str()) {
+                Some(s) => Some(Language::from_str_loose(s).ok_or_else(|| {
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, or python)")
+                })?),
+                None => None,
+            };
+            let max_symbols = args
+                .get("max_symbols")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3)
+                .clamp(1, 8) as usize;
+            let max_lines = args
+                .get("max_lines")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(140)
+                .clamp(20, 500) as usize;
+            query::cmd_explore(db, repo_root, q, lang, max_symbols, max_lines)
         }
         other => anyhow::bail!("unknown tool: {other}"),
     }
@@ -316,6 +358,32 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["target"]
             }
+        },
+        {
+            "name": "cairn_hotspots",
+            "description": "Rank callable symbols by coupling and size (fan-in, fan-out, line count) plus largest files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python)." },
+                    "by": { "type": "string", "description": "Sort key: score, fan-in, fan-out, or size (default score)." },
+                    "limit": { "type": "integer", "description": "Max symbols to return (default 15, max 200)." }
+                }
+            }
+        },
+        {
+            "name": "cairn_explore",
+            "description": "Build a line-budgeted context pack: search matches, exact source lines, and 1-hop callers/callees/includes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query or target (file:symbol, #id)." },
+                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python)." },
+                    "max_symbols": { "type": "integer", "description": "Max symbols to expand with source (default 3, max 8)." },
+                    "max_lines": { "type": "integer", "description": "Strict total output line budget (default 140, range 20..=500)." }
+                },
+                "required": ["query"]
+            }
         }
     ])
 }
@@ -382,7 +450,7 @@ mod tests {
         )
         .unwrap();
         let list_val: Value = serde_json::from_str(&list_resp).unwrap();
-        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 9);
 
         let call_resp = handle_json_rpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cairn_find","arguments":{"query":"alpha"}}}"#,
@@ -439,5 +507,44 @@ mod tests {
         let arr = handle_json_rpc_line("[1, 2]", root, &mut db, false).unwrap();
         let arr_val: Value = serde_json::from_str(&arr).unwrap();
         assert_eq!(arr_val["error"]["code"], -32600);
+
+        let hotspots_resp = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"cairn_hotspots","arguments":{"by":"fan-in","limit":5}}}"#,
+            root,
+            &mut db,
+            false,
+        )
+        .unwrap();
+        let hotspots_val: Value = serde_json::from_str(&hotspots_resp).unwrap();
+        let hotspots_text = hotspots_val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(hotspots_text.contains("Hotspots (by fan-in"));
+        assert!(hotspots_text.contains("alpha"));
+
+        let bad_sort = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"cairn_hotspots","arguments":{"by":"bogus"}}}"#,
+            root,
+            &mut db,
+            false,
+        )
+        .unwrap();
+        let bad_sort_val: Value = serde_json::from_str(&bad_sort).unwrap();
+        assert_eq!(bad_sort_val["result"]["isError"], true);
+
+        let explore_dir = std::env::temp_dir().join(format!("cairn-mcp-explore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&explore_dir);
+        std::fs::create_dir_all(explore_dir.join("src")).unwrap();
+        std::fs::write(explore_dir.join("src/lib.rs"), "fn alpha() {\n    // body\n}\n").unwrap();
+        let explore_resp = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"cairn_explore","arguments":{"query":"alpha","max_lines":30}}}"#,
+            &explore_dir,
+            &mut db,
+            false,
+        )
+        .unwrap();
+        let explore_val: Value = serde_json::from_str(&explore_resp).unwrap();
+        let explore_text = explore_val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(explore_text.contains("fn alpha()"));
+        assert!(explore_text.lines().count() <= 30);
+        let _ = std::fs::remove_dir_all(&explore_dir);
     }
 }

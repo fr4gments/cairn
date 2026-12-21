@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use cairn::db::{Database, default_db_path};
 use cairn::mcp;
-use cairn::model::{Language, SymbolKind};
+use cairn::model::{HotspotSort, Language, SymbolKind};
 use cairn::query;
 use cairn::scanner;
 
@@ -84,6 +84,25 @@ enum Command {
         depth: usize,
         #[arg(long, default_value_t = 60)]
         limit: usize,
+    },
+    /// Show coupling and size hotspots (fan-in, fan-out, line count)
+    Hotspots {
+        #[arg(long)]
+        lang: Option<String>,
+        #[arg(long, default_value = "score")]
+        by: String,
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+    },
+    /// Build a line-budgeted context pack (search + source + 1-hop graph)
+    Explore {
+        query: String,
+        #[arg(long)]
+        lang: Option<String>,
+        #[arg(long, default_value_t = 3)]
+        max_symbols: usize,
+        #[arg(long, default_value_t = 140)]
+        max_lines: usize,
     },
     /// Run MCP JSON-RPC 2.0 server over stdio
     Mcp,
@@ -176,6 +195,39 @@ fn main() -> Result<()> {
         } => {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
             println!("{}", query::cmd_impact(&db, &target, depth, limit)?);
+        }
+        Command::Hotspots { lang, by, limit } => {
+            maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
+            let lang_filter = match lang {
+                Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, or python)")
+                })?),
+                None => None,
+            };
+            let sort_by = HotspotSort::from_str_loose(&by).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown sort key '{by}' (expected score, fan-in, fan-out, or size)"
+                )
+            })?;
+            println!("{}", query::cmd_hotspots(&db, lang_filter, sort_by, limit)?);
+        }
+        Command::Explore {
+            query: q,
+            lang,
+            max_symbols,
+            max_lines,
+        } => {
+            maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
+            let lang_filter = match lang {
+                Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, or python)")
+                })?),
+                None => None,
+            };
+            println!(
+                "{}",
+                query::cmd_explore(&db, &repo_root, &q, lang_filter, max_symbols, max_lines)?
+            );
         }
         Command::Mcp => {
             mcp::run_mcp_server(&repo_root, &mut db, !cli.no_refresh)?;

@@ -250,3 +250,50 @@ pub struct ScanReport {
     pub total_edges: usize,
     pub elapsed_ms: u128,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotspotSort {
+    Score,
+    FanIn,
+    FanOut,
+    Size,
+}
+
+impl HotspotSort {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HotspotSort::Score => "score",
+            HotspotSort::FanIn => "fan-in",
+            HotspotSort::FanOut => "fan-out",
+            HotspotSort::Size => "size",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "score" => Some(HotspotSort::Score),
+            "fan-in" | "fan_in" | "fanin" | "in" => Some(HotspotSort::FanIn),
+            "fan-out" | "fan_out" | "fanout" | "out" => Some(HotspotSort::FanOut),
+            "size" | "lines" => Some(HotspotSort::Size),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HotspotRecord {
+    pub symbol: SymbolRecord,
+    pub fan_in: usize,
+    pub fan_out: usize,
+    pub lines: u32,
+    pub score: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileHotspotRecord {
+    pub path: String,
+    pub language: String,
+    pub line_count: u32,
+    pub symbol_count: usize,
+    pub edge_count: usize,
+}

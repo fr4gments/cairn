@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail};
 
 use crate::db::Database;
-use crate::model::{Language, SymbolKind, SymbolRecord};
+use crate::model::{HotspotSort, Language, SymbolKind, SymbolRecord};
 
 pub fn resolve_target(db: &Database, target: &str) -> Result<SymbolRecord> {
     let target = target.trim();
@@ -579,6 +579,315 @@ pub fn cmd_impact(db: &Database, target: &str, depth: usize, limit: usize) -> Re
     Ok(out.trim_end().to_string())
 }
 
+pub fn cmd_hotspots(
+    db: &Database,
+    lang: Option<Language>,
+    sort_by: HotspotSort,
+    limit: usize,
+) -> Result<String> {
+    let limit = limit.clamp(1, 200);
+    let symbols = db.symbol_hotspots(lang, sort_by, limit)?;
+    let files = db.file_hotspots(lang, limit.min(5))?;
+
+    let mut out = String::new();
+    if let Some(l) = lang {
+        let _ = writeln!(
+            out,
+            "Hotspots (by {}, lang={}, top {limit}):",
+            sort_by.as_str(),
+            l.as_str()
+        );
+    } else {
+        let _ = writeln!(out, "Hotspots (by {}, top {limit}):", sort_by.as_str());
+    }
+
+    if symbols.is_empty() {
+        out.push_str("  (no callable symbols indexed)\n");
+    } else {
+        for h in symbols {
+            let s = &h.symbol;
+            let _ = writeln!(
+                out,
+                "  #{} | score:{} | in:{} out:{} L:{} | {:<6} | {}:L{}-L{} | {}",
+                s.id,
+                h.score,
+                h.fan_in,
+                h.fan_out,
+                h.lines,
+                s.kind.as_str(),
+                sanitize_inline(&s.file_path),
+                s.start_line,
+                s.end_line,
+                sanitize_inline(&s.qualified_name)
+            );
+        }
+    }
+
+    if !files.is_empty() {
+        out.push_str("\nLargest files:\n");
+        for f in files {
+            let _ = writeln!(
+                out,
+                "  {} ({}, {} lines, {} symbols, {} edges)",
+                sanitize_inline(&f.path),
+                sanitize_inline(&f.language),
+                f.line_count,
+                f.symbol_count,
+                f.edge_count
+            );
+        }
+    }
+
+    Ok(out.trim_end().to_string())
+}
+
+pub fn cmd_explore(
+    db: &Database,
+    repo_root: &Path,
+    query: &str,
+    lang: Option<Language>,
+    max_symbols: usize,
+    max_lines: usize,
+) -> Result<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        bail!("empty explore query");
+    }
+    let max_symbols = max_symbols.clamp(1, 8);
+    let max_lines = max_lines.clamp(20, 500);
+
+    let matches = if lang.is_none()
+        && (trimmed.starts_with('#')
+            || trimmed.chars().all(|c| c.is_ascii_digit())
+            || split_file_and_symbol(trimmed).is_some())
+    {
+        match resolve_target(db, trimmed) {
+            Ok(sym) => vec![sym],
+            Err(_) => db.search_fts_relaxed(trimmed, lang, None, max_symbols + 5)?,
+        }
+    } else {
+        db.search_fts_relaxed(trimmed, lang, None, max_symbols + 5)?
+    };
+
+    if matches.is_empty() {
+        return Ok(format!("No symbols matching '{}'", sanitize_inline(trimmed)));
+    }
+
+    let total_found = matches.len();
+    let seed_count = total_found.min(max_symbols);
+    let seeds = &matches[..seed_count];
+    let extra_matches = &matches[seed_count..total_found.min(seed_count + 5)];
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(max_lines.min(160));
+    out_lines.push(format!(
+        "Explore '{}' ({seed_count} expanded, {total_found} matched, budget: {max_lines} lines)",
+        sanitize_inline(trimmed)
+    ));
+
+    let mut file_cache: HashMap<String, String> = HashMap::new();
+
+    for (idx, sym) in seeds.iter().enumerate() {
+        let remaining_budget = max_lines.saturating_sub(out_lines.len());
+        if remaining_budget < 3 {
+            break;
+        }
+
+        let neighbor_lines = build_explore_neighbors(db, sym)?;
+        let remaining_symbols = seeds.len() - idx;
+        let share = remaining_budget / remaining_symbols;
+        let reserved_neighbors = neighbor_lines.len().min(share.saturating_sub(5));
+        let code_budget = share.saturating_sub(1 + reserved_neighbors).max(1);
+
+        let sym_path = sanitize_inline(&sym.file_path);
+        let sym_qname = sanitize_inline(&sym.qualified_name);
+        out_lines.push(format!(
+            "=== [{}/{}] #{} | {} | {}:L{}-L{} | {} ===",
+            idx + 1,
+            seeds.len(),
+            sym.id,
+            sym.kind.as_str(),
+            sym_path,
+            sym.start_line,
+            sym.end_line,
+            sym_qname
+        ));
+
+        let content = if let Some(cached) = file_cache.get(&sym.file_path) {
+            cached
+        } else {
+            let full_path = confine_path(repo_root, &sym.file_path)?;
+            let text = std::fs::read_to_string(&full_path)
+                .with_context(|| format!("failed to read {sym_path}"))?;
+            file_cache.entry(sym.file_path.clone()).or_insert(text)
+        };
+
+        let start = sym.start_line.max(1);
+        let end = sym.end_line.max(start);
+        let snippet: Vec<(u32, &str)> = content
+            .lines()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                let line_no = (i + 1) as u32;
+                if line_no >= start && line_no <= end {
+                    Some((line_no, line))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let allowed = code_budget.min(max_lines.saturating_sub(out_lines.len()));
+        if snippet.len() <= allowed {
+            for (line_no, line) in snippet {
+                out_lines.push(format!("{line_no:>4} | {}", sanitize_code_line(line)));
+            }
+        } else if allowed >= 2 {
+            let shown = allowed - 1;
+            let hidden = snippet.len() - shown;
+            for (line_no, line) in snippet.iter().take(shown) {
+                out_lines.push(format!("{line_no:>4} | {}", sanitize_code_line(line)));
+            }
+            out_lines.push(format!(
+                "     | ... (+{hidden} more lines; use cairn show {sym_path}:{sym_qname})"
+            ));
+        } else if allowed == 1 {
+            out_lines.push(format!(
+                "     | ... (+{} lines; use cairn show {sym_path}:{sym_qname})",
+                snippet.len()
+            ));
+        }
+
+        for line in neighbor_lines.into_iter().take(reserved_neighbors) {
+            if out_lines.len() >= max_lines {
+                break;
+            }
+            out_lines.push(line);
+        }
+    }
+
+    if !extra_matches.is_empty() && out_lines.len() + 2 <= max_lines {
+        out_lines.push("Other matches:".to_string());
+        for s in extra_matches {
+            if out_lines.len() >= max_lines {
+                break;
+            }
+            out_lines.push(format!(
+                "  #{} | {} | {}:L{}-L{} | {}",
+                s.id,
+                s.kind.as_str(),
+                sanitize_inline(&s.file_path),
+                s.start_line,
+                s.end_line,
+                sanitize_inline(&s.qualified_name)
+            ));
+        }
+    }
+
+    Ok(out_lines.join("\n"))
+}
+
+fn build_explore_neighbors(db: &Database, sym: &SymbolRecord) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    let sym_path = sanitize_inline(&sym.file_path);
+    let sym_qname = sanitize_inline(&sym.qualified_name);
+
+    let incoming = db.incoming_edges_for_symbol(sym)?;
+    let mut seen_callers: BTreeSet<(String, Option<String>, u32)> = BTreeSet::new();
+    let mut callers = Vec::new();
+    for e in incoming {
+        if seen_callers.insert((
+            e.src_file_path.clone(),
+            e.src_qualified_name.clone(),
+            e.line,
+        )) {
+            callers.push(e);
+        }
+    }
+    if !callers.is_empty() {
+        lines.push(format!("  Callers ({}):", callers.len()));
+        for e in callers.iter().take(5) {
+            let id_label = e
+                .src_symbol_id
+                .map(|id| format!("#{id} "))
+                .unwrap_or_default();
+            let src_label = sanitize_inline(e.src_qualified_name.as_deref().unwrap_or("<file>"));
+            lines.push(format!(
+                "    <- {id_label}{src_label} ({}:L{}, {})",
+                sanitize_inline(&e.src_file_path),
+                e.line,
+                e.confidence.as_str()
+            ));
+        }
+        if callers.len() > 5 {
+            lines.push(format!(
+                "    ... (+{} more; use cairn callers {sym_path}:{sym_qname})",
+                callers.len() - 5
+            ));
+        }
+    }
+
+    let outgoing = db.outgoing_edges_for_symbol(sym.id)?;
+    let mut seen_callees: BTreeSet<(Option<i64>, String, Option<String>)> = BTreeSet::new();
+    let mut callees = Vec::new();
+    for e in outgoing {
+        if seen_callees.insert((
+            e.dst_symbol_id,
+            e.dst_name.clone(),
+            e.dst_file_path.clone(),
+        )) {
+            callees.push(e);
+        }
+    }
+    if !callees.is_empty() {
+        lines.push(format!("  Callees ({}):", callees.len()));
+        for e in callees.iter().take(6) {
+            let id_label = e
+                .dst_symbol_id
+                .map(|id| format!("#{id} "))
+                .unwrap_or_default();
+            let dst_label = sanitize_inline(
+                e.dst_qualified_name
+                    .as_deref()
+                    .or(e.dst_file_path.as_deref())
+                    .unwrap_or(&e.dst_name),
+            );
+            if let Some(ref dst_file) = e.dst_file_path {
+                lines.push(format!(
+                    "    -> {id_label}{dst_label} ({}, {})",
+                    sanitize_inline(dst_file),
+                    e.confidence.as_str()
+                ));
+            } else {
+                lines.push(format!("    -> {dst_label} ({})", e.confidence.as_str()));
+            }
+        }
+        if callees.len() > 6 {
+            lines.push(format!(
+                "    ... (+{} more; use cairn callees {sym_path}:{sym_qname})",
+                callees.len() - 6
+            ));
+        }
+    }
+
+    let includes = db.incoming_includes_for_file(sym.file_id)?;
+    if !includes.is_empty() {
+        lines.push(format!("  Included by ({}):", includes.len()));
+        for e in includes.iter().take(3) {
+            lines.push(format!(
+                "    <- {}:L{} ({})",
+                sanitize_inline(&e.src_file_path),
+                e.line,
+                e.confidence.as_str()
+            ));
+        }
+        if includes.len() > 3 {
+            lines.push(format!("    ... (+{} more)", includes.len() - 3));
+        }
+    }
+
+    Ok(lines)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,5 +1015,272 @@ mod tests {
         assert!(out.contains("\\n"));
         assert!(out.contains("\\x1b"));
         assert!(out.contains("\\u{202e}"));
+    }
+
+    #[test]
+    fn hotspots_ranking_and_filters() {
+        let mut db = Database::open_in_memory().unwrap();
+        let rs_file = ExtractedFile {
+            symbols: vec![
+                ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "core_leaf".to_string(),
+                    qualified_name: "core_leaf".to_string(),
+                    signature: "fn core_leaf()".to_string(),
+                    doc: String::new(),
+                    start_line: 1,
+                    end_line: 4,
+                },
+                ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "god_fn".to_string(),
+                    qualified_name: "god_fn".to_string(),
+                    signature: "fn god_fn()".to_string(),
+                    doc: String::new(),
+                    start_line: 6,
+                    end_line: 25,
+                },
+                ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "caller_a".to_string(),
+                    qualified_name: "caller_a".to_string(),
+                    signature: "fn caller_a()".to_string(),
+                    doc: String::new(),
+                    start_line: 27,
+                    end_line: 32,
+                },
+                ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "caller_b".to_string(),
+                    qualified_name: "caller_b".to_string(),
+                    signature: "fn caller_b()".to_string(),
+                    doc: String::new(),
+                    start_line: 34,
+                    end_line: 38,
+                },
+                ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "huge_fn".to_string(),
+                    qualified_name: "huge_fn".to_string(),
+                    signature: "fn huge_fn()".to_string(),
+                    doc: String::new(),
+                    start_line: 40,
+                    end_line: 159,
+                },
+            ],
+            edges: vec![
+                // Repeated call from caller_a must count once in fan_in.
+                ExtractedEdge {
+                    src_symbol_index: Some(2),
+                    dst_name: "core_leaf".to_string(),
+                    kind: EdgeKind::Calls,
+                    line: 28,
+                },
+                ExtractedEdge {
+                    src_symbol_index: Some(2),
+                    dst_name: "core_leaf".to_string(),
+                    kind: EdgeKind::Calls,
+                    line: 29,
+                },
+                ExtractedEdge {
+                    src_symbol_index: Some(3),
+                    dst_name: "core_leaf".to_string(),
+                    kind: EdgeKind::Calls,
+                    line: 35,
+                },
+                // Self-recursion must not inflate fan_in or fan_out.
+                ExtractedEdge {
+                    src_symbol_index: Some(0),
+                    dst_name: "core_leaf".to_string(),
+                    kind: EdgeKind::Calls,
+                    line: 3,
+                },
+                // god_fn calls 4 distinct targets.
+                ExtractedEdge {
+                    src_symbol_index: Some(1),
+                    dst_name: "core_leaf".to_string(),
+                    kind: EdgeKind::Calls,
+                    line: 8,
+                },
+                ExtractedEdge {
+                    src_symbol_index: Some(1),
+                    dst_name: "caller_a".to_string(),
+                    kind: EdgeKind::Calls,
+                    line: 9,
+                },
+                ExtractedEdge {
+                    src_symbol_index: Some(1),
+                    dst_name: "caller_b".to_string(),
+                    kind: EdgeKind::Calls,
+                    line: 10,
+                },
+                ExtractedEdge {
+                    src_symbol_index: Some(1),
+                    dst_name: "external_fn".to_string(),
+                    kind: EdgeKind::Calls,
+                    line: 11,
+                },
+            ],
+        };
+        let wgsl_file = ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::ShaderStage,
+                name: "fs_main".to_string(),
+                qualified_name: "fs_main".to_string(),
+                signature: "fn fs_main()".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 50,
+            }],
+            edges: vec![],
+        };
+        db.replace_file_data("src/lib.rs", Language::Rust, 1, 500, 160, &rs_file)
+            .unwrap();
+        db.replace_file_data("src/pass.wgsl", Language::Wgsl, 1, 200, 50, &wgsl_file)
+            .unwrap();
+        db.resolve_edges().unwrap();
+
+        let by_in = cmd_hotspots(&db, None, HotspotSort::FanIn, 5).unwrap();
+        let first_in = by_in.lines().nth(1).unwrap();
+        assert!(first_in.contains("core_leaf"), "expected core_leaf first: {by_in}");
+        assert!(first_in.contains("in:3 out:0"), "expected distinct non-self in:3 out:0: {first_in}");
+
+        let by_out = cmd_hotspots(&db, None, HotspotSort::FanOut, 5).unwrap();
+        let first_out = by_out.lines().nth(1).unwrap();
+        assert!(first_out.contains("god_fn"), "expected god_fn first: {by_out}");
+        assert!(first_out.contains("out:4"), "expected out:4: {first_out}");
+
+        let by_size = cmd_hotspots(&db, None, HotspotSort::Size, 5).unwrap();
+        let first_size = by_size.lines().nth(1).unwrap();
+        assert!(first_size.contains("huge_fn"), "expected huge_fn first: {by_size}");
+        assert!(first_size.contains("L:120"), "expected L:120: {first_size}");
+
+        let by_score = cmd_hotspots(&db, None, HotspotSort::Score, 5).unwrap();
+        assert!(by_score.contains("Largest files:"));
+        assert!(by_score.contains("src/lib.rs (rust, 160 lines"));
+
+        let wgsl_only = cmd_hotspots(&db, Some(Language::Wgsl), HotspotSort::Score, 5).unwrap();
+        assert!(wgsl_only.contains("fs_main"));
+        assert!(!wgsl_only.contains("core_leaf"));
+        assert!(!wgsl_only.contains("src/lib.rs"));
+    }
+
+    #[test]
+    fn explore_returns_source_neighbors_and_respects_budget() {
+        let dir = std::env::temp_dir().join(format!("cairn-explore-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        let mut big_fn = String::from("fn wet_surface_eval(x: f32) -> f32 {\n");
+        for i in 0..58 {
+            big_fn.push_str(&format!("    let v{i} = x + {i}.0;\n"));
+        }
+        big_fn.push_str("    return v57;\n}\n");
+
+        std::fs::write(
+            dir.join("src/surface.wgsl"),
+            format!("{big_fn}\nfn helper_wet() -> f32 {{ return 1.0; }}\nfn caller_wet() -> f32 {{ return wet_surface_eval(helper_wet()); }}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/loader.rs"),
+            "pub const SHADER: &str = include_str!(\"surface.wgsl\");\n",
+        )
+        .unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        crate::scanner::scan_repo(&dir, &mut db, true).unwrap();
+
+        // Direct target explore with neighbors and include_str! link.
+        let out = cmd_explore(&db, &dir, "surface.wgsl:wet_surface_eval", None, 3, 120).unwrap();
+        assert!(out.contains("fn wet_surface_eval"), "missing source: {out}");
+        assert!(out.contains("Callers (1):"), "missing callers: {out}");
+        assert!(out.contains("caller_wet"), "missing caller name: {out}");
+        assert!(out.contains("Included by (1):"), "missing include link: {out}");
+        assert!(out.contains("src/loader.rs"), "missing loader include: {out}");
+        assert!(out.lines().count() <= 120);
+
+        // Relaxed multi-word query spanning tokens across symbol/file names.
+        let relaxed = cmd_explore(&db, &dir, "wet nonexistent_token_xyz", None, 3, 80).unwrap();
+        assert!(relaxed.contains("wet_surface_eval") || relaxed.contains("helper_wet"), "{relaxed}");
+
+        // Tight line budget truncation.
+        let tight = cmd_explore(&db, &dir, "surface.wgsl:wet_surface_eval", None, 3, 25).unwrap();
+        assert!(
+            tight.lines().count() <= 25,
+            "exceeded tight budget ({} lines): {tight}",
+            tight.lines().count()
+        );
+        assert!(tight.contains("use cairn show"), "missing truncation hint: {tight}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explore_security_confine_and_sanitize() {
+        let dir = std::env::temp_dir().join(format!("cairn-explore-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        let evil_file = ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Function,
+                name: "escape_fn".to_string(),
+                qualified_name: "escape_fn".to_string(),
+                signature: "fn escape_fn()".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 2,
+            }],
+            edges: vec![],
+        };
+        db.replace_file_data("../outside.rs", Language::Rust, 1, 10, 2, &evil_file)
+            .unwrap();
+        assert!(cmd_explore(&db, &dir, "escape_fn", None, 3, 40).is_err());
+
+        // Control and bidi chars inside source lines and symbol names must be escaped.
+        let mut db2 = Database::open_in_memory().unwrap();
+        std::fs::write(
+            dir.join("dirty.rs"),
+            "fn dirty\n() {\n    let s = \"\x1b]0;pwn\x07\u{202e}\";\n}\n",
+        )
+        .unwrap();
+        let dirty_file = ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Function,
+                name: "dirty_sym".to_string(),
+                qualified_name: "dirty\nsym\x1b[31m\u{202e}".to_string(),
+                signature: "fn dirty_sym()".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 4,
+            }],
+            edges: vec![],
+        };
+        db2.replace_file_data("dirty.rs", Language::Rust, 1, 40, 4, &dirty_file)
+            .unwrap();
+
+        let explore_out = cmd_explore(&db2, &dir, "dirty_sym", None, 3, 40).unwrap();
+        assert!(!explore_out.contains('\x1b'));
+        assert!(!explore_out.contains('\x07'));
+        assert!(!explore_out.contains('\u{202e}'));
+        assert!(explore_out.contains("\\x1b"));
+        assert!(explore_out.contains("\\u{202e}"));
+
+        let hotspot_out = cmd_hotspots(&db2, None, HotspotSort::Score, 5).unwrap();
+        assert!(!hotspot_out.contains('\x1b'));
+        assert!(!hotspot_out.contains('\u{202e}'));
+        assert!(hotspot_out.contains("\\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
