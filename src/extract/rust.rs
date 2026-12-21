@@ -221,15 +221,24 @@ impl<'a> WalkCtx<'a> {
             "macro_invocation" => {
                 if let Some(macro_node) = node.child_by_field_name("macro") {
                     if let Some(macro_name) = self.node_text(macro_node) {
+                        let line = node.start_position().row as u32 + 1;
+                        let src = enclosing_callable_index.or(parent_symbol_index);
                         if matches!(macro_name.as_str(), "include_str" | "include_bytes" | "include") {
                             let mut cursor = node.walk();
                             for child in node.children(&mut cursor) {
                                 if child.kind() == "token_tree" {
                                     if let Some(path) = self.find_first_string_literal(child) {
-                                        let line = node.start_position().row as u32 + 1;
-                                        let src = enclosing_callable_index.or(parent_symbol_index);
                                         self.push_edge(src, path, EdgeKind::IncludesFile, line);
                                     }
+                                    break;
+                                }
+                            }
+                        } else if macro_name == "concat" {
+                            // Tree-sitter keeps nested macro calls inside `concat!(...)` as raw tokens.
+                            let mut cursor = node.walk();
+                            for child in node.children(&mut cursor) {
+                                if child.kind() == "token_tree" {
+                                    self.extract_nested_includes(child, src);
                                     break;
                                 }
                             }
@@ -314,6 +323,27 @@ impl<'a> WalkCtx<'a> {
     fn node_text(&self, node: Node) -> Option<String> {
         let slice = self.source.get(node.start_byte()..node.end_byte())?;
         Some(slice.to_string())
+    }
+
+    fn extract_nested_includes(&mut self, tree: Node, src: Option<usize>) {
+        let mut cursor = tree.walk();
+        let children: Vec<Node> = tree.children(&mut cursor).collect();
+        let mut i = 0;
+        while i + 2 < children.len() {
+            if children[i].kind() == "identifier" && children[i + 1].kind() == "!" && children[i + 2].kind() == "token_tree" {
+                if let Some(name) = self.node_text(children[i]) {
+                    if matches!(name.as_str(), "include_str" | "include_bytes" | "include") {
+                        if let Some(path) = self.find_first_string_literal(children[i + 2]) {
+                            let line = children[i].start_position().row as u32 + 1;
+                            self.push_edge(src, path, EdgeKind::IncludesFile, line);
+                        }
+                    }
+                }
+                i += 3;
+                continue;
+            }
+            i += 1;
+        }
     }
 
     fn find_first_string_literal(&self, node: Node) -> Option<String> {
@@ -626,5 +656,24 @@ fn auxiliaire() {}
             .find(|s| s.name == "fonction_accentuee")
             .expect("should find fn");
         assert_eq!(sym.doc.chars().count(), 200);
+    }
+
+    #[test]
+    fn extracts_includes_inside_concat() {
+        let src = r#"
+pub const FORWARD_SOURCE: &str = concat!(
+    include_str!("../shaders/pbr_brdf.wgsl"),
+    "\n",
+    include_str!("../shaders/suspension.wgsl"),
+);
+"#;
+        let extracted = RustExtractor.extract(src).expect("extract should succeed");
+        let includes: Vec<&str> = extracted
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::IncludesFile)
+            .map(|e| e.dst_name.as_str())
+            .collect();
+        assert_eq!(includes, vec!["../shaders/pbr_brdf.wgsl", "../shaders/suspension.wgsl"]);
     }
 }
