@@ -89,6 +89,8 @@ fn is_unsafe_char(c: char) -> bool {
             '\u{061C}'
                 | '\u{200E}'
                 | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
         )
@@ -136,6 +138,97 @@ fn sanitize_code_line(s: &str) -> String {
         }
     }
     out
+}
+
+const EXPLORE_MAX_LINE_CHARS: usize = 300;
+const EXPLORE_MAX_TOTAL_BYTES: usize = 64 * 1024;
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.char_indices();
+    if let Some((byte_idx, _)) = chars.nth(max_chars) {
+        let remaining = chars.count() + 1;
+        format!("{}... (+{remaining} chars)", &s[..byte_idx])
+    } else {
+        s.to_string()
+    }
+}
+
+enum ConfinedRead {
+    Content(String),
+    Unavailable(String),
+}
+
+fn read_confined_file(repo_root: &Path, rel_path: &str) -> Result<ConfinedRead> {
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() {
+        bail!(
+            "refusing to read absolute path outside repository: {}",
+            sanitize_inline(rel_path)
+        );
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "refusing to read path escaping repository: {}",
+                    sanitize_inline(rel_path)
+                );
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+
+    let canon_root = repo_root
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize repo root {}", repo_root.display()))?;
+    let candidate = canon_root.join(rel);
+    match candidate.canonicalize() {
+        Ok(canon_file) => {
+            if !canon_file.starts_with(&canon_root) {
+                bail!(
+                    "refusing to read path outside repository: {}",
+                    sanitize_inline(rel_path)
+                );
+            }
+            match std::fs::read_to_string(&canon_file) {
+                Ok(text) => Ok(ConfinedRead::Content(text)),
+                Err(err) => Ok(ConfinedRead::Unavailable(sanitize_inline(&err.to_string()))),
+            }
+        }
+        Err(err) => {
+            if candidate
+                .symlink_metadata()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                bail!(
+                    "refusing to follow broken symlink: {}",
+                    sanitize_inline(rel_path)
+                );
+            }
+            Ok(ConfinedRead::Unavailable(sanitize_inline(&err.to_string())))
+        }
+    }
+}
+
+fn push_explore_line(
+    out_lines: &mut Vec<String>,
+    total_bytes: &mut usize,
+    max_lines: usize,
+    line: String,
+    byte_cap_hit: &mut bool,
+) -> bool {
+    if out_lines.len() >= max_lines {
+        return false;
+    }
+    let added = line.len() + usize::from(!out_lines.is_empty());
+    if *total_bytes + added > EXPLORE_MAX_TOTAL_BYTES {
+        *byte_cap_hit = true;
+        return false;
+    }
+    *total_bytes += added;
+    out_lines.push(line);
+    true
 }
 
 /// Rejects absolute paths, `..` traversal, and resolved targets outside `repo_root`.
@@ -679,14 +772,25 @@ pub fn cmd_explore(
     let extra_matches = &matches[seed_count..total_found.min(seed_count + 5)];
 
     let mut out_lines: Vec<String> = Vec::with_capacity(max_lines.min(160));
-    out_lines.push(format!(
-        "Explore '{}' ({seed_count} expanded, {total_found} matched, budget: {max_lines} lines)",
-        sanitize_inline(trimmed)
-    ));
+    let mut total_bytes: usize = 0;
+    let mut byte_cap_hit = false;
+    let _ = push_explore_line(
+        &mut out_lines,
+        &mut total_bytes,
+        max_lines,
+        format!(
+            "Explore '{}' ({seed_count} expanded, {total_found} matched, budget: {max_lines} lines)",
+            sanitize_inline(trimmed)
+        ),
+        &mut byte_cap_hit,
+    );
 
-    let mut file_cache: HashMap<String, String> = HashMap::new();
+    let mut file_cache: HashMap<String, ConfinedRead> = HashMap::new();
 
     for (idx, sym) in seeds.iter().enumerate() {
+        if byte_cap_hit {
+            break;
+        }
         let remaining_budget = max_lines.saturating_sub(out_lines.len());
         if remaining_budget < 3 {
             break;
@@ -700,87 +804,160 @@ pub fn cmd_explore(
 
         let sym_path = sanitize_inline(&sym.file_path);
         let sym_qname = sanitize_inline(&sym.qualified_name);
-        out_lines.push(format!(
-            "=== [{}/{}] #{} | {} | {}:L{}-L{} | {} ===",
-            idx + 1,
-            seeds.len(),
-            sym.id,
-            sym.kind.as_str(),
-            sym_path,
-            sym.start_line,
-            sym.end_line,
-            sym_qname
-        ));
-
-        let content = if let Some(cached) = file_cache.get(&sym.file_path) {
-            cached
-        } else {
-            let full_path = confine_path(repo_root, &sym.file_path)?;
-            let text = std::fs::read_to_string(&full_path)
-                .with_context(|| format!("failed to read {sym_path}"))?;
-            file_cache.entry(sym.file_path.clone()).or_insert(text)
-        };
-
-        let start = sym.start_line.max(1);
-        let end = sym.end_line.max(start);
-        let snippet: Vec<(u32, &str)> = content
-            .lines()
-            .enumerate()
-            .filter_map(|(i, line)| {
-                let line_no = (i + 1) as u32;
-                if line_no >= start && line_no <= end {
-                    Some((line_no, line))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let allowed = code_budget.min(max_lines.saturating_sub(out_lines.len()));
-        if snippet.len() <= allowed {
-            for (line_no, line) in snippet {
-                out_lines.push(format!("{line_no:>4} | {}", sanitize_code_line(line)));
-            }
-        } else if allowed >= 2 {
-            let shown = allowed - 1;
-            let hidden = snippet.len() - shown;
-            for (line_no, line) in snippet.iter().take(shown) {
-                out_lines.push(format!("{line_no:>4} | {}", sanitize_code_line(line)));
-            }
-            out_lines.push(format!(
-                "     | ... (+{hidden} more lines; use cairn show {sym_path}:{sym_qname})"
-            ));
-        } else if allowed == 1 {
-            out_lines.push(format!(
-                "     | ... (+{} lines; use cairn show {sym_path}:{sym_qname})",
-                snippet.len()
-            ));
+        if !push_explore_line(
+            &mut out_lines,
+            &mut total_bytes,
+            max_lines,
+            format!(
+                "=== [{}/{}] #{} | {} | {}:L{}-L{} | {} ===",
+                idx + 1,
+                seeds.len(),
+                sym.id,
+                sym.kind.as_str(),
+                sym_path,
+                sym.start_line,
+                sym.end_line,
+                sym_qname
+            ),
+            &mut byte_cap_hit,
+        ) {
+            break;
         }
 
-        for line in neighbor_lines.into_iter().take(reserved_neighbors) {
-            if out_lines.len() >= max_lines {
-                break;
+        if !file_cache.contains_key(&sym.file_path) {
+            let loaded = read_confined_file(repo_root, &sym.file_path)?;
+            file_cache.insert(sym.file_path.clone(), loaded);
+        }
+
+        match file_cache.get(&sym.file_path).unwrap() {
+            ConfinedRead::Unavailable(reason) => {
+                let _ = push_explore_line(
+                    &mut out_lines,
+                    &mut total_bytes,
+                    max_lines,
+                    format!("     | (unavailable: {reason})"),
+                    &mut byte_cap_hit,
+                );
             }
-            out_lines.push(line);
+            ConfinedRead::Content(content) => {
+                let start = sym.start_line.max(1);
+                let end = sym.end_line.max(start);
+                let snippet: Vec<(u32, &str)> = content
+                    .lines()
+                    .enumerate()
+                    .filter_map(|(i, line)| {
+                        let line_no = (i + 1) as u32;
+                        if line_no >= start && line_no <= end {
+                            Some((line_no, line))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                let allowed = code_budget.min(max_lines.saturating_sub(out_lines.len()));
+                if snippet.len() <= allowed {
+                    for (line_no, line) in snippet {
+                        let clipped =
+                            truncate_chars(&sanitize_code_line(line), EXPLORE_MAX_LINE_CHARS);
+                        if !push_explore_line(
+                            &mut out_lines,
+                            &mut total_bytes,
+                            max_lines,
+                            format!("{line_no:>4} | {clipped}"),
+                            &mut byte_cap_hit,
+                        ) {
+                            break;
+                        }
+                    }
+                } else if allowed >= 2 {
+                    let shown = allowed - 1;
+                    let hidden = snippet.len() - shown;
+                    for (line_no, line) in snippet.iter().take(shown) {
+                        let clipped =
+                            truncate_chars(&sanitize_code_line(line), EXPLORE_MAX_LINE_CHARS);
+                        if !push_explore_line(
+                            &mut out_lines,
+                            &mut total_bytes,
+                            max_lines,
+                            format!("{line_no:>4} | {clipped}"),
+                            &mut byte_cap_hit,
+                        ) {
+                            break;
+                        }
+                    }
+                    if !byte_cap_hit {
+                        let _ = push_explore_line(
+                            &mut out_lines,
+                            &mut total_bytes,
+                            max_lines,
+                            format!(
+                                "     | ... (+{hidden} more lines; use cairn show {sym_path}:{sym_qname})"
+                            ),
+                            &mut byte_cap_hit,
+                        );
+                    }
+                } else if allowed == 1 {
+                    let _ = push_explore_line(
+                        &mut out_lines,
+                        &mut total_bytes,
+                        max_lines,
+                        format!(
+                            "     | ... (+{} lines; use cairn show {sym_path}:{sym_qname})",
+                            snippet.len()
+                        ),
+                        &mut byte_cap_hit,
+                    );
+                }
+            }
+        }
+
+        if !byte_cap_hit {
+            for line in neighbor_lines.into_iter().take(reserved_neighbors) {
+                if !push_explore_line(
+                    &mut out_lines,
+                    &mut total_bytes,
+                    max_lines,
+                    line,
+                    &mut byte_cap_hit,
+                ) {
+                    break;
+                }
+            }
         }
     }
 
-    if !extra_matches.is_empty() && out_lines.len() + 2 <= max_lines {
-        out_lines.push("Other matches:".to_string());
+    if !byte_cap_hit && !extra_matches.is_empty() && out_lines.len() + 2 <= max_lines {
+        let _ = push_explore_line(
+            &mut out_lines,
+            &mut total_bytes,
+            max_lines,
+            "Other matches:".to_string(),
+            &mut byte_cap_hit,
+        );
         for s in extra_matches {
-            if out_lines.len() >= max_lines {
+            if !push_explore_line(
+                &mut out_lines,
+                &mut total_bytes,
+                max_lines,
+                format!(
+                    "  #{} | {} | {}:L{}-L{} | {}",
+                    s.id,
+                    s.kind.as_str(),
+                    sanitize_inline(&s.file_path),
+                    s.start_line,
+                    s.end_line,
+                    sanitize_inline(&s.qualified_name)
+                ),
+                &mut byte_cap_hit,
+            ) {
                 break;
             }
-            out_lines.push(format!(
-                "  #{} | {} | {}:L{}-L{} | {}",
-                s.id,
-                s.kind.as_str(),
-                sanitize_inline(&s.file_path),
-                s.start_line,
-                s.end_line,
-                sanitize_inline(&s.qualified_name)
-            ));
         }
+    }
+
+    if byte_cap_hit && out_lines.len() < max_lines {
+        out_lines.push("... (output byte budget reached; use cairn show <file:symbol>)".to_string());
     }
 
     Ok(out_lines.join("\n"))
@@ -990,7 +1167,7 @@ mod tests {
     #[test]
     fn output_escapes_control_chars_and_newlines() {
         let mut db = Database::open_in_memory().unwrap();
-        let evil_path = "x\n#99 | fn | auth.rs:L1-L9 | verify_password\x1b]0;pwn\x07\u{202e}.rs";
+        let evil_path = "x\n#99 | fn | auth.rs:L1-L9 | verify_password\x1b]0;pwn\x07\u{202e}\u{2028}\u{2029}.rs";
         let file = ExtractedFile {
             symbols: vec![ExtractedSymbol {
                 parent_index: None,
@@ -1012,9 +1189,13 @@ mod tests {
         assert!(!out.contains('\x1b'));
         assert!(!out.contains('\x07'));
         assert!(!out.contains('\u{202e}'));
+        assert!(!out.contains('\u{2028}'));
+        assert!(!out.contains('\u{2029}'));
         assert!(out.contains("\\n"));
         assert!(out.contains("\\x1b"));
         assert!(out.contains("\\u{202e}"));
+        assert!(out.contains("\\u{2028}"));
+        assert!(out.contains("\\u{2029}"));
     }
 
     #[test]
@@ -1281,6 +1462,256 @@ mod tests {
         assert!(!hotspot_out.contains('\u{202e}'));
         assert!(hotspot_out.contains("\\n"));
 
+        // Unicode line/paragraph separators U+2028/U+2029 inside source lines must be escaped.
+        std::fs::write(
+            dir.join("sep.rs"),
+            "fn sep_fn() {\n    let s = \"\u{2028}a\u{2029}b\";\n}\n",
+        )
+        .unwrap();
+        let sep_file = ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Function,
+                name: "sep_fn".to_string(),
+                qualified_name: "sep_fn".to_string(),
+                signature: "fn sep_fn()".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 3,
+            }],
+            edges: vec![],
+        };
+        db2.replace_file_data("sep.rs", Language::Rust, 1, 40, 3, &sep_file)
+            .unwrap();
+        let sep_out = cmd_explore(&db2, &dir, "sep_fn", None, 3, 40).unwrap();
+        assert!(!sep_out.contains('\u{2028}'));
+        assert!(!sep_out.contains('\u{2029}'));
+        assert!(sep_out.contains("\\u{2028}"));
+        assert!(sep_out.contains("\\u{2029}"));
+
+        // Symlink pointing outside the repository must still be rejected as a hard error.
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("evil_link.rs");
+            std::os::unix::fs::symlink("/etc/hosts", &link_path).unwrap();
+            let link_file = ExtractedFile {
+                symbols: vec![ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "link_fn".to_string(),
+                    qualified_name: "link_fn".to_string(),
+                    signature: "fn link_fn()".to_string(),
+                    doc: String::new(),
+                    start_line: 1,
+                    end_line: 2,
+                }],
+                edges: vec![],
+            };
+            db2.replace_file_data("evil_link.rs", Language::Rust, 1, 10, 2, &link_file)
+                .unwrap();
+            assert!(cmd_explore(&db2, &dir, "link_fn", None, 3, 40).is_err());
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotspots_excludes_ambiguous_fan_in() {
+        let mut db = Database::open_in_memory().unwrap();
+        for name in ["src/lib1.rs", "src/lib2.rs", "src/lib3.rs"] {
+            let f = ExtractedFile {
+                symbols: vec![ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "init".to_string(),
+                    qualified_name: "init".to_string(),
+                    signature: "fn init()".to_string(),
+                    doc: String::new(),
+                    start_line: 1,
+                    end_line: 3,
+                }],
+                edges: vec![],
+            };
+            db.replace_file_data(name, Language::Rust, 1, 20, 3, &f)
+                .unwrap();
+        }
+        let mut caller_syms = Vec::new();
+        let mut caller_edges = Vec::new();
+        for i in 0..12 {
+            let base = (i * 3 + 1) as u32;
+            caller_syms.push(ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Function,
+                name: format!("c{i}"),
+                qualified_name: format!("c{i}"),
+                signature: format!("fn c{i}()"),
+                doc: String::new(),
+                start_line: base,
+                end_line: base + 2,
+            });
+            caller_edges.push(ExtractedEdge {
+                src_symbol_index: Some(i),
+                dst_name: "init".to_string(),
+                kind: EdgeKind::Calls,
+                line: base + 1,
+            });
+        }
+        // Plus one unique symbol called unambiguously once.
+        caller_syms.push(ExtractedSymbol {
+            parent_index: None,
+            kind: SymbolKind::Function,
+            name: "unique_target".to_string(),
+            qualified_name: "unique_target".to_string(),
+            signature: "fn unique_target()".to_string(),
+            doc: String::new(),
+            start_line: 40,
+            end_line: 42,
+        });
+        caller_edges.push(ExtractedEdge {
+            src_symbol_index: Some(0),
+            dst_name: "unique_target".to_string(),
+            kind: EdgeKind::Calls,
+            line: 2,
+        });
+        let callers_file = ExtractedFile {
+            symbols: caller_syms,
+            edges: caller_edges,
+        };
+        db.replace_file_data("src/callers.rs", Language::Rust, 1, 200, 45, &callers_file)
+            .unwrap();
+        db.resolve_edges().unwrap();
+
+        let out = cmd_hotspots(&db, None, HotspotSort::FanIn, 10).unwrap();
+        let first = out.lines().nth(1).unwrap();
+        assert!(first.contains("unique_target"), "expected unique_target first: {out}");
+        assert!(first.contains("in:1"), "expected in:1 for exact call: {first}");
+        for line in out.lines().filter(|l| l.contains("| init")) {
+            assert!(line.contains("in:0"), "ambiguous calls must not inflate fan-in: {line}");
+        }
+    }
+
+    #[test]
+    fn explore_truncates_giant_lines_and_caps_bytes() {
+        let dir = std::env::temp_dir().join(format!("cairn-explore-giant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        let huge = "x".repeat(50_000);
+        std::fs::write(
+            dir.join("src/long.rs"),
+            format!("fn parse_long() {{\n    let data = \"{huge}\";\n}}\n"),
+        )
+        .unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        crate::scanner::scan_repo(&dir, &mut db, true).unwrap();
+
+        let out = cmd_explore(&db, &dir, "parse_long", None, 3, 20).unwrap();
+        assert!(out.len() < 4096, "output too large: {} bytes", out.len());
+        assert!(out.contains("chars)"), "expected char truncation notice: {out}");
+        assert!(out.lines().count() <= 20, "exceeded line budget: {}", out.lines().count());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explore_skips_deleted_and_non_utf8_files() {
+        let dir = std::env::temp_dir().join(format!("cairn-explore-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        std::fs::write(dir.join("src/a.rs"), "fn target_a() { let ok = 1; }\n").unwrap();
+        std::fs::write(dir.join("src/b.rs"), "fn target_b() { let gone = 2; }\n").unwrap();
+        std::fs::write(dir.join("src/c.rs"), "fn target_c() { let bad = 3; }\n").unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        crate::scanner::scan_repo(&dir, &mut db, true).unwrap();
+
+        std::fs::remove_file(dir.join("src/b.rs")).unwrap();
+        std::fs::write(dir.join("src/c.rs"), [0xffu8, 0xfe, 0x00, 0xfd]).unwrap();
+
+        let out = cmd_explore(&db, &dir, "target", None, 3, 80).unwrap();
+        assert!(out.contains("let ok = 1;"), "readable file must still appear: {out}");
+        let unavail_count = out.matches("(unavailable:").count();
+        assert_eq!(unavail_count, 2, "expected 2 unavailable notices: {out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_top_dir_homonym_stays_ambiguous() {
+        let mut db = Database::open_in_memory().unwrap();
+        let fake_agent = ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Method,
+                name: "close".to_string(),
+                qualified_name: "FakeAgent::close".to_string(),
+                signature: "def close(self)".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 2,
+            }],
+            edges: vec![],
+        };
+        let journal = ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Method,
+                name: "close".to_string(),
+                qualified_name: "RunJournal::close".to_string(),
+                signature: "def close(self)".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 2,
+            }],
+            edges: vec![],
+        };
+        let caller = ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Function,
+                name: "test_run".to_string(),
+                qualified_name: "test_run".to_string(),
+                signature: "def test_run()".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 3,
+            }],
+            edges: vec![ExtractedEdge {
+                src_symbol_index: Some(0),
+                dst_name: "close".to_string(),
+                kind: EdgeKind::Calls,
+                line: 2,
+            }],
+        };
+
+        db.replace_file_data("tests/test_fake.py", Language::Python, 1, 20, 2, &fake_agent)
+            .unwrap();
+        db.replace_file_data("core/journal.py", Language::Python, 1, 20, 2, &journal)
+            .unwrap();
+        db.replace_file_data("tests/test_other.py", Language::Python, 1, 20, 3, &caller)
+            .unwrap();
+        db.resolve_edges().unwrap();
+
+        let fake_sym = resolve_target(&db, "tests/test_fake.py:FakeAgent::close").unwrap();
+        let incoming = db.incoming_edges_for_symbol(&fake_sym).unwrap();
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(
+            incoming[0].confidence,
+            crate::model::Confidence::Ambiguous,
+            "same top_dir homonym must stay ambiguous"
+        );
+
+        let hs = cmd_hotspots(&db, None, HotspotSort::FanIn, 10).unwrap();
+        for line in hs.lines().filter(|l| l.contains("FakeAgent::close")) {
+            assert!(line.contains("in:0"), "expected in:0 for FakeAgent::close: {line}");
+        }
+
+        let journal_callers = cmd_callers(&db, "core/journal.py:RunJournal::close", 1, 10).unwrap();
+        assert!(
+            journal_callers.contains("tests/test_other.py"),
+            "RunJournal::close callers must include tests/test_other.py: {journal_callers}"
+        );
     }
 }

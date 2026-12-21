@@ -10,7 +10,7 @@ use crate::model::{
     HotspotSort, Language, SymbolKind, SymbolRecord,
 };
 
-const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION: &str = "4";
 
 /// A parsed file ready to be applied inside a single atomic scan transaction.
 #[derive(Debug, Clone)]
@@ -207,9 +207,11 @@ impl Database {
         )?;
 
         let current_version = current_schema_version(&tx)?;
-        if has_files && current_version.as_deref() == Some("2") {
-            // In-place v2 -> v3 migration: add index supporting incremental edge resolution.
-            tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);")?;
+        if has_files && matches!(current_version.as_deref(), Some("2") | Some("3")) {
+            if current_version.as_deref() == Some("2") {
+                tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);")?;
+            }
+            resolve_edges_in_tx(&tx)?;
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -872,6 +874,7 @@ impl Database {
                  FROM edges
                  WHERE dst_symbol_id IS NOT NULL
                    AND kind IN ('calls', 'reads_uniform')
+                   AND confidence IN ('exact', 'local')
                    AND (src_symbol_id IS NULL OR src_symbol_id != dst_symbol_id)
                  GROUP BY dst_symbol_id
              ),
@@ -1520,10 +1523,14 @@ fn escape_like(s: &str) -> String {
         .replace('_', "\\_")
 }
 
+const MAX_FTS_TOKENS: usize = 16;
+
 fn build_fts_query(query: &str) -> Option<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
     let tokens: Vec<String> = query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|tok| !tok.is_empty())
+        .filter(|tok| !tok.is_empty() && seen.insert(*tok))
+        .take(MAX_FTS_TOKENS)
         .map(|tok| format!("\"{tok}\"*"))
         .collect();
     if tokens.is_empty() {
@@ -1534,12 +1541,19 @@ fn build_fts_query(query: &str) -> Option<String> {
 }
 
 fn build_fts_or_query(query: &str) -> Option<String> {
-    let tokens: Vec<String> = query
+    let mut raw_count = 0usize;
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut tokens: Vec<String> = Vec::new();
+    for tok in query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|tok| !tok.is_empty())
-        .map(|tok| format!("\"{tok}\"*"))
-        .collect();
-    if tokens.len() <= 1 {
+    {
+        raw_count += 1;
+        if tok.chars().count() >= 2 && seen.insert(tok) && tokens.len() < MAX_FTS_TOKENS {
+            tokens.push(format!("\"{tok}\"*"));
+        }
+    }
+    if raw_count <= 1 || tokens.is_empty() {
         None
     } else {
         Some(tokens.join(" OR "))
@@ -1652,19 +1666,11 @@ where
         return (Some(same_lang[0].id()), None, Confidence::Exact);
     }
     let src_top = top_dir(src_path);
-    let same_top: Vec<&&T> = same_lang
+    let preferred = same_lang
         .iter()
-        .filter(|c| top_dir(c.file_path()) == src_top)
-        .collect();
-    if !same_top.is_empty() {
-        let conf = if same_top.len() == 1 {
-            Confidence::Exact
-        } else {
-            Confidence::Ambiguous
-        };
-        return (Some(same_top[0].id()), None, conf);
-    }
-    (Some(same_lang[0].id()), None, Confidence::Ambiguous)
+        .find(|c| top_dir(c.file_path()) == src_top)
+        .unwrap_or(&same_lang[0]);
+    (Some(preferred.id()), None, Confidence::Ambiguous)
 }
 
 trait HasSymInfo {
@@ -2353,5 +2359,48 @@ mod tests {
         let inc_snap = snapshot_edges(&db);
         db.resolve_edges().unwrap();
         assert_eq!(inc_snap, snapshot_edges(&db));
+    }
+
+    #[test]
+    fn fts_relaxed_bounds_long_and_single_char_queries() {
+        let mut db = Database::open_in_memory().unwrap();
+        let file = ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Function,
+                name: "alpha_beta_gamma".to_string(),
+                qualified_name: "alpha_beta_gamma".to_string(),
+                signature: "fn alpha_beta_gamma()".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 3,
+            }],
+            edges: vec![],
+        };
+        db.replace_file_data("src/lib.rs", Language::Rust, 1, 20, 3, &file)
+            .unwrap();
+
+        let single_letters = "z ".repeat(400);
+        let t0 = std::time::Instant::now();
+        let hits = db.search_fts_relaxed(&single_letters, None, None, 10).unwrap();
+        assert!(t0.elapsed().as_millis() < 50, "single-letter query too slow: {:?}", t0.elapsed());
+        assert!(hits.is_empty());
+
+        let single_a = "a ".repeat(400);
+        let t0a = std::time::Instant::now();
+        let _ = db.search_fts_relaxed(&single_a, None, None, 10).unwrap();
+        assert!(t0a.elapsed().as_millis() < 50, "single-letter 'a' query too slow: {:?}", t0a.elapsed());
+
+        let long_query = (0..40)
+            .map(|i| format!("tok{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let t1 = std::time::Instant::now();
+        let _ = db.search_fts_relaxed(&long_query, None, None, 10).unwrap();
+        assert!(t1.elapsed().as_millis() < 50, "long query too slow: {:?}", t1.elapsed());
+
+        let or_q = build_fts_or_query("a b alpha c beta").unwrap();
+        assert_eq!(or_q, "\"alpha\"* OR \"beta\"*");
+        assert!(build_fts_or_query("a b c").is_none());
     }
 }
