@@ -37,6 +37,16 @@ pub fn resolve_target(db: &Database, target: &str) -> Result<SymbolRecord> {
         0 => bail!("no symbol found matching '{}'", sanitize_inline(target)),
         1 => Ok(matches.into_iter().next().unwrap()),
         _ => {
+            // If multiple matches exist but exactly one is a concrete definition
+            // (e.g. `.hpp` prototype + `.cpp` definition), resolve directly to it.
+            let defs: Vec<SymbolRecord> = matches
+                .iter()
+                .filter(|s| !s.is_declaration)
+                .cloned()
+                .collect();
+            if defs.len() == 1 {
+                return Ok(defs.into_iter().next().unwrap());
+            }
             let mut msg = format!(
                 "ambiguous target '{}' ({} matches); specify #id or file:name:\n",
                 sanitize_inline(target),
@@ -1218,6 +1228,7 @@ mod tests {
                     doc: "returns 1".to_string(),
                     start_line: 1,
                     end_line: 3,
+                    is_declaration: false,
                 },
                 ExtractedSymbol {
                     parent_index: None,
@@ -1228,6 +1239,7 @@ mod tests {
                     doc: String::new(),
                     start_line: 5,
                     end_line: 7,
+                    is_declaration: false,
                 },
             ],
             edges: vec![ExtractedEdge {
@@ -1284,6 +1296,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 2,
+                is_declaration: false,
             }],
             edges: vec![],
         };
@@ -1312,6 +1325,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 2,
+                is_declaration: false,
             }],
             edges: vec![],
         };
@@ -1346,6 +1360,7 @@ mod tests {
                     doc: String::new(),
                     start_line: 1,
                     end_line: 4,
+                    is_declaration: false,
                 },
                 ExtractedSymbol {
                     parent_index: None,
@@ -1356,6 +1371,7 @@ mod tests {
                     doc: String::new(),
                     start_line: 6,
                     end_line: 25,
+                    is_declaration: false,
                 },
                 ExtractedSymbol {
                     parent_index: None,
@@ -1366,6 +1382,7 @@ mod tests {
                     doc: String::new(),
                     start_line: 27,
                     end_line: 32,
+                    is_declaration: false,
                 },
                 ExtractedSymbol {
                     parent_index: None,
@@ -1376,6 +1393,7 @@ mod tests {
                     doc: String::new(),
                     start_line: 34,
                     end_line: 38,
+                    is_declaration: false,
                 },
                 ExtractedSymbol {
                     parent_index: None,
@@ -1386,6 +1404,7 @@ mod tests {
                     doc: String::new(),
                     start_line: 40,
                     end_line: 159,
+                    is_declaration: false,
                 },
             ],
             edges: vec![
@@ -1452,6 +1471,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 50,
+                is_declaration: false,
             }],
             edges: vec![],
         };
@@ -1554,6 +1574,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 2,
+                is_declaration: false,
             }],
             edges: vec![],
         };
@@ -1578,6 +1599,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 4,
+                is_declaration: false,
             }],
             edges: vec![],
         };
@@ -1612,6 +1634,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 3,
+                is_declaration: false,
             }],
             edges: vec![],
         };
@@ -1638,6 +1661,7 @@ mod tests {
                     doc: String::new(),
                     start_line: 1,
                     end_line: 2,
+                    is_declaration: false,
                 }],
                 edges: vec![],
             };
@@ -1663,6 +1687,7 @@ mod tests {
                     doc: String::new(),
                     start_line: 1,
                     end_line: 3,
+                    is_declaration: false,
                 }],
                 edges: vec![],
             };
@@ -1682,6 +1707,7 @@ mod tests {
                 doc: String::new(),
                 start_line: base,
                 end_line: base + 2,
+                is_declaration: false,
             });
             caller_edges.push(ExtractedEdge {
                 src_symbol_index: Some(i),
@@ -1700,6 +1726,7 @@ mod tests {
             doc: String::new(),
             start_line: 40,
             end_line: 42,
+            is_declaration: false,
         });
         caller_edges.push(ExtractedEdge {
             src_symbol_index: Some(0),
@@ -1785,6 +1812,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 2,
+                is_declaration: false,
             }],
             edges: vec![],
         };
@@ -1798,6 +1826,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 2,
+                is_declaration: false,
             }],
             edges: vec![],
         };
@@ -1811,6 +1840,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 3,
+                is_declaration: false,
             }],
             edges: vec![ExtractedEdge {
                 src_symbol_index: Some(0),
@@ -1916,6 +1946,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 1,
+                is_declaration: false,
             }],
             edges: vec![],
         };
@@ -1929,6 +1960,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 1,
+                is_declaration: false,
             }],
             edges: vec![],
         };

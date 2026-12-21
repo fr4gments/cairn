@@ -406,6 +406,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 2,
+                is_declaration: false,
             }],
             edges: vec![],
         };

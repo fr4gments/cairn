@@ -1,9 +1,10 @@
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
-use crate::extract::LanguageExtractor;
+use crate::extract::{LanguageExtractor, parse_with_timeout, truncate_name};
 use crate::model::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, Language, SymbolKind};
 
 pub struct PythonExtractor;
@@ -19,9 +20,7 @@ impl LanguageExtractor for PythonExtractor {
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .context("failed to load Python tree-sitter grammar")?;
 
-        let tree = parser
-            .parse(source, None)
-            .context("failed to parse Python source")?;
+        let tree = parse_with_timeout(&mut parser, source, "Python")?;
 
         let mut collector = PythonCollector {
             source,
@@ -38,7 +37,7 @@ const MAX_AST_DEPTH: usize = 256;
 struct WalkFrame<'tree> {
     node: Node<'tree>,
     parent_symbol_index: Option<usize>,
-    current_class: Option<String>,
+    current_class: Option<Rc<str>>,
     enclosing_callable_index: Option<usize>,
     decorated_node: Option<Node<'tree>>,
     depth: usize,
@@ -122,7 +121,7 @@ impl<'a> PythonCollector<'a> {
                             stack.push(WalkFrame {
                                 node: body,
                                 parent_symbol_index: Some(idx),
-                                current_class: Some(name),
+                                current_class: Some(Rc::from(truncate_name(&name))),
                                 enclosing_callable_index: None,
                                 decorated_node: None,
                                 depth: depth + 1,
@@ -289,6 +288,8 @@ impl<'a> PythonCollector<'a> {
     ) -> usize {
         let start_line = node.start_position().row as u32 + 1;
         let end_line = node.end_position().row as u32 + 1;
+        let name = truncate_name(&name);
+        let qualified_name = truncate_name(&qualified_name);
         let idx = self.file.symbols.len();
         self.file.symbols.push(ExtractedSymbol {
             parent_index,
@@ -299,6 +300,7 @@ impl<'a> PythonCollector<'a> {
             doc,
             start_line,
             end_line,
+            is_declaration: false,
         });
         idx
     }
@@ -709,5 +711,18 @@ MAX = LIMIT = 10
         assert!(consts.contains(&"DEFAULT_PATH"), "missing DEFAULT_PATH in {consts:?}");
         assert!(consts.contains(&"MAX"), "missing MAX in {consts:?}");
         assert!(consts.contains(&"LIMIT"), "missing LIMIT in {consts:?}");
+    }
+
+    #[test]
+    fn long_class_name_with_wide_list_does_not_explode_memory() {
+        let huge_cls = format!("C{}", "B".repeat(50_000));
+        let items = (0..10_000).map(|_| "0").collect::<Vec<_>>().join(",");
+        let src = format!("class {huge_cls}:\n    data = [{items}]\n");
+        let extracted = PythonExtractor.extract(&src).expect("extract should succeed");
+        assert_eq!(extracted.symbols.len(), 1);
+        assert!(extracted.symbols[0].name.chars().count() <= crate::extract::MAX_NAME_CHARS);
+        assert!(
+            extracted.symbols[0].qualified_name.chars().count() <= crate::extract::MAX_NAME_CHARS
+        );
     }
 }

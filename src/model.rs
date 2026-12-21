@@ -188,6 +188,8 @@ pub struct ExtractedSymbol {
     pub start_line: u32,
     /// 1-based inclusive end line
     pub end_line: u32,
+    /// True for forward/header declarations (e.g. `.hpp` prototypes or Rust trait method signatures).
+    pub is_declaration: bool,
 }
 
 /// A directed edge extracted from a file before cross-file resolution.
@@ -217,6 +219,7 @@ pub struct SymbolRecord {
     pub doc: String,
     pub start_line: u32,
     pub end_line: u32,
+    pub is_declaration: bool,
 }
 
 /// Stored edge row returned by DB queries.

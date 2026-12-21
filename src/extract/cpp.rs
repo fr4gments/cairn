@@ -1,9 +1,10 @@
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
-use crate::extract::LanguageExtractor;
+use crate::extract::{LanguageExtractor, parse_with_timeout, truncate_name};
 use crate::model::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, Language, SymbolKind};
 
 pub struct CppExtractor;
@@ -19,9 +20,7 @@ impl LanguageExtractor for CppExtractor {
             .set_language(&tree_sitter_cpp::LANGUAGE.into())
             .context("failed to load C++ tree-sitter grammar")?;
 
-        let tree = parser
-            .parse(source, None)
-            .context("failed to parse C++ source")?;
+        let tree = parse_with_timeout(&mut parser, source, "C++")?;
 
         let mut collector = CppCollector {
             source,
@@ -38,8 +37,8 @@ const MAX_AST_DEPTH: usize = 512;
 struct WalkFrame<'tree> {
     node: Node<'tree>,
     parent_symbol_index: Option<usize>,
-    scope_prefix: Option<String>,
-    current_class: Option<String>,
+    scope_prefix: Option<Rc<str>>,
+    current_class: Option<Rc<str>>,
     in_class_body: bool,
     enclosing_callable_index: Option<usize>,
     outer_span_node: Option<Node<'tree>>,
@@ -118,7 +117,7 @@ impl<'a> CppCollector<'a> {
                         .map(|s| s.trim().trim_start_matches("::").to_string())
                         .filter(|s| !s.is_empty());
                     let (new_parent, new_scope) = if let Some(name) = ns_name {
-                        let qualified = join_scope(scope_prefix.as_deref(), &name);
+                        let qualified = truncate_name(&join_scope(scope_prefix.as_deref(), &name));
                         let signature = extract_header_signature(outer_span_node.unwrap_or(node), self.source);
                         let idx = self.push_symbol(
                             outer_span_node.unwrap_or(node),
@@ -128,8 +127,9 @@ impl<'a> CppCollector<'a> {
                             qualified.clone(),
                             signature,
                             leading_doc,
+                            false,
                         );
-                        (Some(idx), Some(qualified))
+                        (Some(idx), Some(Rc::from(qualified)))
                     } else {
                         (parent_symbol_index, scope_prefix)
                     };
@@ -170,7 +170,8 @@ impl<'a> CppCollector<'a> {
                         SymbolKind::Struct
                     };
                     let span_node = outer_span_node.unwrap_or(node);
-                    let qualified_name = join_scope(scope_prefix.as_deref(), &name);
+                    let qualified_name =
+                        truncate_name(&join_scope(scope_prefix.as_deref(), &name));
                     let signature = extract_header_signature(span_node, self.source);
                     let idx = self.push_symbol(
                         span_node,
@@ -180,14 +181,16 @@ impl<'a> CppCollector<'a> {
                         qualified_name.clone(),
                         signature,
                         leading_doc,
+                        false,
                     );
                     if depth < MAX_AST_DEPTH {
+                        let q_rc: Rc<str> = Rc::from(qualified_name);
                         self.push_children_with_docs(
                             &mut stack,
                             body,
                             Some(idx),
-                            Some(qualified_name.clone()),
-                            Some(qualified_name),
+                            Some(Rc::clone(&q_rc)),
+                            Some(q_rc),
                             true,
                             None,
                             depth + 1,
@@ -215,6 +218,7 @@ impl<'a> CppCollector<'a> {
                                 qualified_name,
                                 signature,
                                 leading_doc,
+                                false,
                             );
                         }
                     }
@@ -243,7 +247,10 @@ impl<'a> CppCollector<'a> {
                         let owner_class = if clean_qual.is_empty() {
                             current_class.clone()
                         } else {
-                            Some(join_scope(scope_prefix.as_deref(), &clean_qual))
+                            Some(Rc::from(truncate_name(&join_scope(
+                                scope_prefix.as_deref(),
+                                &clean_qual,
+                            ))))
                         };
                         (SymbolKind::Method, full_qual, owner_class)
                     } else if in_class_body && enclosing_callable_index.is_none() {
@@ -273,6 +280,7 @@ impl<'a> CppCollector<'a> {
                         qualified_name,
                         signature,
                         leading_doc,
+                        false,
                     );
 
                     if depth < MAX_AST_DEPTH {
@@ -335,6 +343,7 @@ impl<'a> CppCollector<'a> {
                             qualified_name,
                             signature,
                             leading_doc,
+                            true,
                         );
                         continue;
                     }
@@ -379,6 +388,7 @@ impl<'a> CppCollector<'a> {
                             qualified_name,
                             signature,
                             leading_doc,
+                            true,
                         );
                         continue;
                     }
@@ -398,6 +408,7 @@ impl<'a> CppCollector<'a> {
                             qualified_name,
                             signature,
                             leading_doc,
+                            false,
                         );
                     }
                     continue;
@@ -417,6 +428,7 @@ impl<'a> CppCollector<'a> {
                             qualified_name,
                             signature,
                             leading_doc,
+                            false,
                         );
                     }
                     continue;
@@ -434,6 +446,7 @@ impl<'a> CppCollector<'a> {
                             name,
                             signature,
                             leading_doc,
+                            false,
                         );
                     }
                     continue;
@@ -451,6 +464,7 @@ impl<'a> CppCollector<'a> {
                             name,
                             signature,
                             leading_doc,
+                            false,
                         );
                     }
                     continue;
@@ -498,6 +512,32 @@ impl<'a> CppCollector<'a> {
                         self.push_edge(enclosing_callable_index, target, EdgeKind::Calls, line);
                     }
                     // Always continue walking children so nested/chained calls are extracted.
+                }
+                "if_statement" => {
+                    // Do not increment depth on `if -> else_clause` so long `else if` chains stay flat.
+                    let mut cursor = node.walk();
+                    let children: Vec<Node<'tree>> = node.named_children(&mut cursor).collect();
+                    for child in children.into_iter().rev() {
+                        let next_depth = if child.kind() == "else_clause" {
+                            depth
+                        } else {
+                            depth + 1
+                        };
+                        if next_depth <= MAX_AST_DEPTH {
+                            stack.push(WalkFrame {
+                                node: child,
+                                parent_symbol_index,
+                                scope_prefix: scope_prefix.clone(),
+                                current_class: current_class.clone(),
+                                in_class_body,
+                                enclosing_callable_index,
+                                outer_span_node: None,
+                                depth: next_depth,
+                                leading_doc: String::new(),
+                            });
+                        }
+                    }
+                    continue;
                 }
                 "else_clause" => {
                     // Do not increment depth on `else if` chains so long chains never drop calls.
@@ -571,8 +611,8 @@ impl<'a> CppCollector<'a> {
         stack: &mut Vec<WalkFrame<'tree>>,
         container: Node<'tree>,
         parent_symbol_index: Option<usize>,
-        scope_prefix: Option<String>,
-        current_class: Option<String>,
+        scope_prefix: Option<Rc<str>>,
+        current_class: Option<Rc<str>>,
         in_class_body: bool,
         enclosing_callable_index: Option<usize>,
         next_depth: usize,
@@ -640,7 +680,10 @@ impl<'a> CppCollector<'a> {
         qualified_name: String,
         signature: String,
         doc: String,
+        is_declaration: bool,
     ) -> usize {
+        let name = truncate_name(&name);
+        let qualified_name = truncate_name(&qualified_name);
         let idx = self.file.symbols.len();
         self.file.symbols.push(ExtractedSymbol {
             parent_index,
@@ -651,6 +694,7 @@ impl<'a> CppCollector<'a> {
             doc,
             start_line: node.start_position().row as u32 + 1,
             end_line: node.end_position().row as u32 + 1,
+            is_declaration,
         });
         idx
     }
@@ -727,7 +771,9 @@ fn extract_declarator_name(mut node: Node<'_>, source: &str) -> Option<(String, 
                     .map(|s| s.trim().trim_start_matches("::").trim_end_matches("::").to_string())
                     .filter(|s| !s.is_empty());
                 let raw_name = name_node.utf8_text(source.as_bytes()).ok()?.trim();
-                let clean_name = if name_node.kind() == "template_function" {
+                let clean_name = if name_node.kind() == "operator_name" {
+                    raw_name.to_string()
+                } else if name_node.kind() == "template_function" {
                     name_node
                         .child_by_field_name("name")
                         .and_then(|n| n.utf8_text(source.as_bytes()).ok())
@@ -811,8 +857,7 @@ fn extract_callee_name(
             if arg_txt == Some("this")
                 && let Some(cls) = current_class
             {
-                let short_cls = cls.rsplit("::").next().unwrap_or(cls);
-                return Some(format!("{short_cls}::{field_txt}"));
+                return Some(format!("{cls}::{field_txt}"));
             }
             Some(field_txt.to_string())
         }
@@ -821,17 +866,40 @@ fn extract_callee_name(
 }
 
 fn strip_template_args(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut parts_out: Vec<String> = Vec::new();
     let mut depth = 0usize;
-    for ch in s.chars() {
-        match ch {
-            '<' => depth += 1,
-            '>' => depth = depth.saturating_sub(1),
-            c if depth == 0 && !c.is_whitespace() => out.push(c),
-            _ => {}
+    let mut cur = String::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if depth == 0 && bytes[i..].starts_with(b"::") {
+            parts_out.push(cur.clone());
+            cur.clear();
+            i += 2;
+            continue;
         }
+        let ch = s[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if ch == '<' {
+            // Preserve operator names like operator<, operator<<, operator<=, operator<=>.
+            if cur.starts_with("operator") {
+                cur.push(ch);
+            } else {
+                depth += 1;
+            }
+        } else if ch == '>' {
+            if depth > 0 {
+                depth -= 1;
+            } else if cur.starts_with("operator") {
+                cur.push(ch);
+            }
+        } else if depth == 0 && !ch.is_whitespace() {
+            cur.push(ch);
+        }
+        i += ch_len;
     }
-    out
+    parts_out.push(cur);
+    parts_out.join("::")
 }
 
 fn is_stdlib_noise(name: &str) -> bool {
@@ -1018,11 +1086,11 @@ Vec3 Vec3::normalize() {
         assert!(has_edge(EdgeKind::IncludesFile, "math.hpp"));
         assert!(has_edge(EdgeKind::Imports, "vector"));
         assert!(has_edge(EdgeKind::Calls, "make_seed"));
-        assert!(has_edge(EdgeKind::Calls, "Solver::helper"));
+        assert!(has_edge(EdgeKind::Calls, "engine::math::Solver::helper"));
         assert!(has_edge(EdgeKind::Calls, "Vec3::dot"));
         assert!(has_edge(EdgeKind::Calls, "outer"));
         assert!(has_edge(EdgeKind::Calls, "inner"));
-        assert!(has_edge(EdgeKind::Calls, "Vec3::length"));
+        assert!(has_edge(EdgeKind::Calls, "engine::math::Vec3::length"));
         assert!(has_edge(EdgeKind::Calls, "make_vec"));
         assert!(!has_edge(EdgeKind::Calls, "std::move"));
         assert!(!has_edge(EdgeKind::Calls, "printf"));
@@ -1052,12 +1120,149 @@ Vec3 Vec3::normalize() {
     #[test]
     fn preserves_calls_in_long_else_if_chain() {
         let mut src = String::from("void chain(int x) {\n    if (x == 0) { first(); }\n");
-        for i in 1..300 {
+        for i in 1..2_000 {
             src.push_str(&format!("    else if (x == {i}) {{ mid(); }}\n"));
         }
         src.push_str("    else { final_call(); }\n}\n");
         let ex = CppExtractor.extract(&src).unwrap();
         assert!(ex.edges.iter().any(|e| e.dst_name == "final_call"));
+        assert!(
+            ex.edges.len() >= 2_001,
+            "expected >= 2001 edges in 2000-branch else-if chain, got {}",
+            ex.edges.len()
+        );
+    }
+
+    #[test]
+    fn long_namespaces_with_wide_array_does_not_explode_memory() {
+        let ns_open = (0..10)
+            .map(|i| format!("namespace ns{i}_{} {{ ", "N".repeat(2_000)))
+            .collect::<Vec<_>>()
+            .join("");
+        let ns_close = "}".repeat(10);
+        let arr = (0..15_000).map(|_| "0").collect::<Vec<_>>().join(",");
+        let src = format!("{ns_open} int data[] = {{{arr}}}; {ns_close}\n");
+        let t0 = std::time::Instant::now();
+        let ex = CppExtractor.extract(&src).unwrap();
+        assert!(t0.elapsed().as_millis() < 1500, "took too long: {:?}", t0.elapsed());
+        for sym in &ex.symbols {
+            assert!(sym.name.chars().count() <= crate::extract::MAX_NAME_CHARS);
+            assert!(sym.qualified_name.chars().count() <= crate::extract::MAX_NAME_CHARS);
+        }
+    }
+
+    #[test]
+    fn preserves_cpp_operator_names() {
+        let src = r#"
+template <typename T>
+struct Box {
+    bool operator<(const Box& o) const;
+    bool operator<=(const Box& o) const;
+    Box operator<<(int n) const;
+    T* operator->() const;
+};
+"#;
+        let ex = CppExtractor.extract(src).unwrap();
+        let names: Vec<&str> = ex.symbols.iter().map(|s| s.qualified_name.as_str()).collect();
+        for expected in [
+            "Box::operator<",
+            "Box::operator<=",
+            "Box::operator<<",
+            "Box::operator->",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+    }
+
+    #[test]
+    fn header_prototype_and_cpp_definition_resolve_exact_with_namespaces() {
+        let dir = std::env::temp_dir().join(format!("cairn-cpp-proto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("include")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        std::fs::write(
+            dir.join("include/solver.hpp"),
+            r#"
+namespace engine {
+struct Vec {
+    static float dot();
+};
+class Solver {
+public:
+    void step();
+    void helper();
+};
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/solver.cpp"),
+            r#"
+#include "solver.hpp"
+namespace engine {
+float Vec::dot() { return 1.0f; }
+void Solver::step() {
+    this->helper();
+    Vec::dot();
+}
+void Solver::helper() {}
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/main.cpp"),
+            r#"
+#include "solver.hpp"
+int main() {
+    engine::Solver s;
+    engine::Solver::step();
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        scanner::scan_repo(&dir, &mut db, true).unwrap();
+
+        // `resolve_target` on ambiguous proto+def resolves unambiguously to the .cpp definition.
+        let step_def = query::resolve_target(&db, "engine::Solver::step").unwrap();
+        assert_eq!(step_def.file_path, "src/solver.cpp");
+        assert!(!step_def.is_declaration);
+
+        // Specifying the header file still reaches the prototype.
+        let step_decl = query::resolve_target(&db, "solver.hpp:engine::Solver::step").unwrap();
+        assert_eq!(step_decl.file_path, "include/solver.hpp");
+        assert!(step_decl.is_declaration);
+
+        // `this->helper()` inside namespace engine resolves Exact to src/solver.cpp.
+        let helper_def = query::resolve_target(&db, "engine::Solver::helper").unwrap();
+        let helper_in = db.incoming_edges_for_symbol(&helper_def).unwrap();
+        assert!(
+            helper_in.iter().any(|e| e.src_file_path == "src/solver.cpp"
+                && e.confidence == crate::model::Confidence::Exact),
+            "expected Exact call from src/solver.cpp: {helper_in:?}"
+        );
+
+        // `Vec::dot()` inside namespace engine resolves Exact to engine::Vec::dot in src/solver.cpp.
+        let dot_def = query::resolve_target(&db, "engine::Vec::dot").unwrap();
+        let dot_in = db.incoming_edges_for_symbol(&dot_def).unwrap();
+        assert!(
+            dot_in.iter().any(|e| e.src_file_path == "src/solver.cpp"
+                && e.confidence == crate::model::Confidence::Exact),
+            "expected Exact namespace-suffix call for Vec::dot: {dot_in:?}"
+        );
+
+        // Hotspots exclude .hpp prototypes (check the symbol ranking section before `Largest files:`).
+        let hs = query::cmd_hotspots(&db, Some(Language::Cpp), crate::model::HotspotSort::Score, 10).unwrap();
+        let sym_section = hs.split("Largest files:").next().unwrap();
+        assert!(!sym_section.contains("include/solver.hpp"), "prototypes must not appear in hotspots: {sym_section}");
+        assert!(sym_section.contains("src/solver.cpp"), "{sym_section}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

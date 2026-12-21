@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
-use crate::extract::LanguageExtractor;
+use crate::extract::{LanguageExtractor, parse_with_timeout, truncate_name};
 use crate::model::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, Language, SymbolKind};
 
 pub struct WgslExtractor;
@@ -19,9 +19,7 @@ impl LanguageExtractor for WgslExtractor {
             .set_language(&tree_sitter_wgsl_bevy::LANGUAGE.into())
             .context("failed to load tree-sitter WGSL grammar")?;
 
-        let tree = parser
-            .parse(source, None)
-            .context("tree-sitter failed to parse WGSL source")?;
+        let tree = parse_with_timeout(&mut parser, source, "WGSL")?;
 
         let root = tree.root_node();
         let mut file = ExtractedFile::default();
@@ -92,6 +90,7 @@ fn collect_declarations_iterative<'a>(
                         let end_line = child.end_position().row as u32 + 1;
 
                         let idx = file.symbols.len();
+                        let name = truncate_name(&name);
                         file.symbols.push(ExtractedSymbol {
                             parent_index: None,
                             kind,
@@ -101,6 +100,7 @@ fn collect_declarations_iterative<'a>(
                             doc,
                             start_line,
                             end_line,
+                            is_declaration: false,
                         });
                         fn_nodes.push((idx, child));
                     }
@@ -110,6 +110,7 @@ fn collect_declarations_iterative<'a>(
                         let attrs = collect_attributes_from_slice(&children, i, child, source);
                         let signature = extract_signature(child, source, &attrs);
                         let doc = extract_doc_from_slice(&children, i, source);
+                        let name = truncate_name(&name);
                         file.symbols.push(ExtractedSymbol {
                             parent_index: None,
                             kind: SymbolKind::Struct,
@@ -119,6 +120,7 @@ fn collect_declarations_iterative<'a>(
                             doc,
                             start_line: child.start_position().row as u32 + 1,
                             end_line: child.end_position().row as u32 + 1,
+                            is_declaration: false,
                         });
                     }
                 }
@@ -136,6 +138,7 @@ fn collect_declarations_iterative<'a>(
                         };
                         let signature = extract_signature(child, source, &attrs);
                         let doc = extract_doc_from_slice(&children, i, source);
+                        let name = truncate_name(&name);
                         file.symbols.push(ExtractedSymbol {
                             parent_index: None,
                             kind,
@@ -145,6 +148,7 @@ fn collect_declarations_iterative<'a>(
                             doc,
                             start_line: child.start_position().row as u32 + 1,
                             end_line: child.end_position().row as u32 + 1,
+                            is_declaration: false,
                         });
                     }
                 }
@@ -156,6 +160,7 @@ fn collect_declarations_iterative<'a>(
                         let attrs = collect_attributes_from_slice(&children, i, child, source);
                         let signature = extract_signature(child, source, &attrs);
                         let doc = extract_doc_from_slice(&children, i, source);
+                        let name = truncate_name(&name);
                         file.symbols.push(ExtractedSymbol {
                             parent_index: None,
                             kind: SymbolKind::Const,
@@ -165,6 +170,7 @@ fn collect_declarations_iterative<'a>(
                             doc,
                             start_line: child.start_position().row as u32 + 1,
                             end_line: child.end_position().row as u32 + 1,
+                            is_declaration: false,
                         });
                     }
                 }
@@ -175,6 +181,7 @@ fn collect_declarations_iterative<'a>(
                         let attrs = collect_attributes_from_slice(&children, i, child, source);
                         let signature = extract_signature(child, source, &attrs);
                         let doc = extract_doc_from_slice(&children, i, source);
+                        let name = truncate_name(&name);
                         file.symbols.push(ExtractedSymbol {
                             parent_index: None,
                             kind: SymbolKind::TypeAlias,
@@ -184,6 +191,7 @@ fn collect_declarations_iterative<'a>(
                             doc,
                             start_line: child.start_position().row as u32 + 1,
                             end_line: child.end_position().row as u32 + 1,
+                            is_declaration: false,
                         });
                     }
                 }

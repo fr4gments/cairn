@@ -1,9 +1,10 @@
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
-use crate::extract::LanguageExtractor;
+use crate::extract::{LanguageExtractor, parse_with_timeout, truncate_name};
 use crate::model::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, Language, SymbolKind};
 
 pub struct RustExtractor;
@@ -19,9 +20,7 @@ impl LanguageExtractor for RustExtractor {
             .set_language(&tree_sitter_rust::LANGUAGE.into())
             .context("failed to load tree-sitter Rust grammar")?;
 
-        let tree = parser
-            .parse(source, None)
-            .context("tree-sitter failed to parse Rust source")?;
+        let tree = parse_with_timeout(&mut parser, source, "Rust")?;
 
         let mut ctx = WalkCtx {
             source,
@@ -39,7 +38,7 @@ const MAX_AST_DEPTH: usize = 512;
 struct WalkFrame<'tree> {
     node: Node<'tree>,
     parent_symbol_index: Option<usize>,
-    current_impl_type: Option<String>,
+    current_impl_type: Option<Rc<str>>,
     enclosing_callable_index: Option<usize>,
     depth: usize,
     doc: String,
@@ -105,6 +104,7 @@ impl<'a> WalkCtx<'a> {
                             name,
                             qualified_name,
                             doc,
+                            node.kind() == "function_signature_item",
                         );
 
                         if depth < MAX_AST_DEPTH
@@ -185,6 +185,7 @@ impl<'a> WalkCtx<'a> {
                             name.clone(),
                             name.clone(),
                             doc,
+                            false,
                         );
                         if depth < MAX_AST_DEPTH
                             && let Some(body) = node.child_by_field_name("body")
@@ -192,7 +193,7 @@ impl<'a> WalkCtx<'a> {
                             stack.push(WalkFrame {
                                 node: body,
                                 parent_symbol_index: Some(idx),
-                                current_impl_type: Some(name),
+                                current_impl_type: Some(Rc::from(truncate_name(&name))),
                                 enclosing_callable_index: None,
                                 depth: depth + 1,
                                 doc: String::new(),
@@ -214,6 +215,7 @@ impl<'a> WalkCtx<'a> {
                             name.clone(),
                             name,
                             doc,
+                            false,
                         );
                         if depth < MAX_AST_DEPTH
                             && let Some(body) = node.child_by_field_name("body")
@@ -254,6 +256,7 @@ impl<'a> WalkCtx<'a> {
                             impl_label.clone(),
                             impl_label,
                             doc,
+                            false,
                         ))
                     } else {
                         parent_symbol_index
@@ -262,7 +265,7 @@ impl<'a> WalkCtx<'a> {
                     let next_impl_type = if base_type.is_empty() {
                         current_impl_type
                     } else {
-                        Some(base_type)
+                        Some(Rc::from(truncate_name(&base_type)))
                     };
 
                     if depth < MAX_AST_DEPTH
@@ -406,9 +409,18 @@ impl<'a> WalkCtx<'a> {
         if name.is_empty() {
             return None;
         }
-        Some(self.push_symbol(node, parent_symbol_index, sym_kind, name.clone(), name, doc))
+        Some(self.push_symbol(
+            node,
+            parent_symbol_index,
+            sym_kind,
+            name.clone(),
+            name,
+            doc,
+            false,
+        ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_symbol(
         &mut self,
         node: Node,
@@ -417,10 +429,13 @@ impl<'a> WalkCtx<'a> {
         name: String,
         qualified_name: String,
         doc: String,
+        is_declaration: bool,
     ) -> usize {
         let start_line = node.start_position().row as u32 + 1;
         let end_line = node.end_position().row as u32 + 1;
         let signature = extract_signature(node, self.source);
+        let name = truncate_name(&name);
+        let qualified_name = truncate_name(&qualified_name);
 
         let idx = self.file.symbols.len();
         self.file.symbols.push(ExtractedSymbol {
@@ -432,6 +447,7 @@ impl<'a> WalkCtx<'a> {
             doc,
             start_line,
             end_line,
+            is_declaration,
         });
         idx
     }
@@ -1112,5 +1128,18 @@ fn run_tests() {
 
         let extracted = RustExtractor.extract(&src).expect("extract should succeed");
         assert!(extracted.symbols.iter().any(|s| s.name == "deep"));
+    }
+
+    #[test]
+    fn long_impl_name_with_wide_array_does_not_explode_memory() {
+        let huge_type = format!("T{}", "A".repeat(50_000));
+        let arr = (0..10_000).map(|_| "0").collect::<Vec<_>>().join(",");
+        let src = format!("impl {huge_type} {{ fn f() {{ let _ = [{arr}]; }} }}\n");
+        let extracted = RustExtractor.extract(&src).expect("extract should succeed");
+        assert!(extracted.symbols.iter().any(|s| s.name == "f"));
+        for sym in &extracted.symbols {
+            assert!(sym.name.chars().count() <= crate::extract::MAX_NAME_CHARS);
+            assert!(sym.qualified_name.chars().count() <= crate::extract::MAX_NAME_CHARS);
+        }
     }
 }

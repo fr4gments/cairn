@@ -10,8 +10,8 @@ use crate::model::{
     HotspotSort, Language, SymbolKind, SymbolRecord,
 };
 
-const SCHEMA_VERSION: &str = "4";
-const SCHEMA_VERSION_NUM: u32 = 4;
+const SCHEMA_VERSION: &str = "5";
+const SCHEMA_VERSION_NUM: u32 = 5;
 
 /// A parsed file ready to be applied inside a single atomic scan transaction.
 #[derive(Debug, Clone)]
@@ -218,18 +218,30 @@ impl Database {
                 );
             }
         }
-        if has_files && matches!(current_version.as_deref(), Some("2") | Some("3")) {
-            if current_version.as_deref() == Some("2") {
-                tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);")?;
-            }
-            resolve_edges_in_tx(&tx)?;
-            tx.execute(
-                "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![SCHEMA_VERSION],
+        if has_files && matches!(current_version.as_deref(), Some("2") | Some("3") | Some("4")) {
+            let has_cpp: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE language = 'cpp')",
+                [],
+                |r| r.get(0),
             )?;
-            tx.commit()?;
-            return Ok(());
+            if !has_cpp {
+                if current_version.as_deref() == Some("2") {
+                    tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);")?;
+                }
+                tx.execute_batch(
+                    "ALTER TABLE symbols ADD COLUMN is_declaration INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                if matches!(current_version.as_deref(), Some("2") | Some("3")) {
+                    resolve_edges_in_tx(&tx)?;
+                }
+                tx.execute(
+                    "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![SCHEMA_VERSION],
+                )?;
+                tx.commit()?;
+                return Ok(());
+            }
         }
 
         if has_files {
@@ -267,7 +279,8 @@ impl Database {
                  signature TEXT NOT NULL,
                  doc TEXT NOT NULL,
                  start_line INTEGER NOT NULL,
-                 end_line INTEGER NOT NULL
+                 end_line INTEGER NOT NULL,
+                 is_declaration INTEGER NOT NULL DEFAULT 0
              );
 
              CREATE TABLE IF NOT EXISTS edges (
@@ -384,7 +397,7 @@ impl Database {
                 for row in rows {
                     let (name, qname) = row?;
                     dirty_symbol_names.insert(name);
-                    dirty_symbol_names.insert(qname);
+                    insert_qname_and_suffixes(&mut dirty_symbol_names, &qname);
                 }
             }
 
@@ -402,16 +415,19 @@ impl Database {
                     for row in rows {
                         let (name, qname) = row?;
                         dirty_symbol_names.insert(name);
-                        dirty_symbol_names.insert(qname);
+                        insert_qname_and_suffixes(&mut dirty_symbol_names, &qname);
                     }
                 }
                 for sym in &u.extracted.symbols {
                     dirty_symbol_names.insert(sym.name.clone());
-                    dirty_symbol_names.insert(sym.qualified_name.clone());
+                    insert_qname_and_suffixes(&mut dirty_symbol_names, &sym.qualified_name);
                 }
                 for edge in &u.extracted.edges {
                     if !matches!(edge.kind, EdgeKind::IncludesFile) {
                         lookup_names.insert(edge.dst_name.clone());
+                        if let Some((_, tail)) = edge.dst_name.rsplit_once("::") {
+                            lookup_names.insert(tail.to_string());
+                        }
                     }
                 }
             }
@@ -568,7 +584,7 @@ impl Database {
     pub fn entry_points(&self, limit: usize) -> Result<Vec<SymbolRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.file_id, f.path, f.language, s.parent_id, s.kind, s.name,
-                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line
+                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line, s.is_declaration
              FROM symbols s
              JOIN files f ON f.id = s.file_id
              WHERE s.kind = 'shader' OR s.name = 'main'
@@ -627,7 +643,7 @@ impl Database {
     pub fn symbols_in_file(&self, file_id: i64) -> Result<Vec<SymbolRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.file_id, f.path, f.language, s.parent_id, s.kind, s.name,
-                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line
+                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line, s.is_declaration
              FROM symbols s
              JOIN files f ON f.id = s.file_id
              WHERE s.file_id = ?1
@@ -685,7 +701,7 @@ impl Database {
 
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.file_id, f.path, f.language, s.parent_id, s.kind, s.name,
-                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line
+                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line, s.is_declaration
              FROM symbols_fts
              JOIN symbols s ON s.id = symbols_fts.rowid
              JOIN files f ON f.id = s.file_id
@@ -724,7 +740,7 @@ impl Database {
 
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.file_id, f.path, f.language, s.parent_id, s.kind, s.name,
-                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line
+                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line, s.is_declaration
              FROM symbols s
              JOIN files f ON f.id = s.file_id
              WHERE (s.qualified_name LIKE ?1 ESCAPE '\\' OR s.name LIKE ?1 ESCAPE '\\' OR s.signature LIKE ?1 ESCAPE '\\' OR s.doc LIKE ?1 ESCAPE '\\' OR f.path LIKE ?1 ESCAPE '\\')
@@ -752,7 +768,7 @@ impl Database {
         self.conn
             .query_row(
                 "SELECT s.id, s.file_id, f.path, f.language, s.parent_id, s.kind, s.name,
-                        s.qualified_name, s.signature, s.doc, s.start_line, s.end_line
+                        s.qualified_name, s.signature, s.doc, s.start_line, s.end_line, s.is_declaration
                  FROM symbols s
                  JOIN files f ON f.id = s.file_id
                  WHERE s.id = ?1",
@@ -774,7 +790,7 @@ impl Database {
             let suffix_pat = format!("%/{}", escape_like(norm));
             let mut stmt = self.conn.prepare(
                 "SELECT s.id, s.file_id, f.path, f.language, s.parent_id, s.kind, s.name,
-                        s.qualified_name, s.signature, s.doc, s.start_line, s.end_line
+                        s.qualified_name, s.signature, s.doc, s.start_line, s.end_line, s.is_declaration
                  FROM symbols s
                  JOIN files f ON f.id = s.file_id
                  WHERE (s.qualified_name = ?1 OR s.name = ?1)
@@ -790,7 +806,7 @@ impl Database {
 
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.file_id, f.path, f.language, s.parent_id, s.kind, s.name,
-                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line
+                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line, s.is_declaration
              FROM symbols s
              JOIN files f ON f.id = s.file_id
              WHERE s.qualified_name = ?1 OR s.name = ?1
@@ -914,7 +930,7 @@ impl Database {
                  GROUP BY src_symbol_id
              )
              SELECT s.id, s.file_id, f.path, f.language, s.parent_id, s.kind, s.name,
-                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line,
+                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line, s.is_declaration,
                     COALESCE(fi.cnt, 0) AS fi_cnt,
                     COALESCE(fo.cnt, 0) AS fo_cnt,
                     MAX(1, s.end_line - s.start_line + 1) AS line_span,
@@ -924,6 +940,7 @@ impl Database {
              LEFT JOIN fan_in fi ON fi.sym_id = s.id
              LEFT JOIN fan_out fo ON fo.sym_id = s.id
              WHERE s.kind IN ('fn', 'method', 'shader')
+               AND s.is_declaration = 0
                AND (?1 IS NULL OR f.language = ?1)
              ORDER BY {order_clause}
              LIMIT ?2"
@@ -933,10 +950,10 @@ impl Database {
         let rows = stmt.query_map(params![lang_str, limit as i64], |row| {
             Ok(HotspotRecord {
                 symbol: map_symbol_row(row)?,
-                fan_in: row.get::<_, i64>(12)? as usize,
-                fan_out: row.get::<_, i64>(13)? as usize,
-                lines: row.get::<_, i64>(14)? as u32,
-                score: row.get::<_, i64>(15)? as u64,
+                fan_in: row.get::<_, i64>(13)? as usize,
+                fan_out: row.get::<_, i64>(14)? as usize,
+                lines: row.get::<_, i64>(15)? as u32,
+                score: row.get::<_, i64>(16)? as u64,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -1076,8 +1093,8 @@ fn replace_file_in_tx(
     let mut sym_ids: Vec<i64> = Vec::with_capacity(extracted.symbols.len());
     {
         let mut ins_sym = tx.prepare(
-            "INSERT INTO symbols(file_id, parent_id, kind, name, qualified_name, signature, doc, start_line, end_line)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO symbols(file_id, parent_id, kind, name, qualified_name, signature, doc, start_line, end_line, is_declaration)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let mut ins_fts = tx.prepare(
             "INSERT INTO symbols_fts(rowid, symbol_id, name, qualified_name, signature, doc, file_path)
@@ -1098,6 +1115,7 @@ fn replace_file_in_tx(
                 sym.doc,
                 sym.start_line,
                 sym.end_line,
+                i64::from(sym.is_declaration),
             ])?;
             let sym_id = tx.last_insert_rowid();
             sym_ids.push(sym_id);
@@ -1149,7 +1167,7 @@ fn resolve_single_edge(
     edge: &EdgeToResolve,
     file_info_by_id: &HashMap<i64, (String, String)>,
     file_by_path: &HashMap<String, i64>,
-    all_paths: &[String],
+    suffix_index: &HashMap<String, Option<i64>>,
     by_qualified: &HashMap<String, Vec<SymLookupEntry>>,
     by_name: &HashMap<String, Vec<SymLookupEntry>>,
 ) -> Option<(Option<i64>, Option<i64>, Confidence)> {
@@ -1163,15 +1181,9 @@ fn resolve_single_edge(
             } else {
                 let norm_dst = edge.dst_name.replace('\\', "/");
                 let suffix = norm_dst.trim_start_matches("./");
-                let mut matches = all_paths
-                    .iter()
-                    .filter(|p| p.as_str() == suffix || p.ends_with(&format!("/{suffix}")))
-                    .collect::<Vec<_>>();
-                if matches.len() == 1 {
-                    let fid = file_by_path[matches.remove(0)];
-                    (None, Some(fid), Confidence::Exact)
-                } else {
-                    (None, None, Confidence::Unresolved)
+                match suffix_index.get(suffix) {
+                    Some(&Some(fid)) => (None, Some(fid), Confidence::Exact),
+                    _ => (None, None, Confidence::Unresolved),
                 }
             }
         }
@@ -1203,9 +1215,14 @@ fn resolve_single_edge(
 
 fn load_all_files_maps(
     tx: &Transaction<'_>,
-) -> Result<(HashMap<String, i64>, HashMap<i64, (String, String)>, Vec<String>)> {
+) -> Result<(
+    HashMap<String, i64>,
+    HashMap<i64, (String, String)>,
+    HashMap<String, Option<i64>>,
+)> {
     let mut file_by_path: HashMap<String, i64> = HashMap::new();
     let mut file_info_by_id: HashMap<i64, (String, String)> = HashMap::new();
+    let mut suffix_index: HashMap<String, Option<i64>> = HashMap::new();
     let mut stmt = tx.prepare("SELECT id, path, language FROM files")?;
     let rows = stmt.query_map([], |row| {
         Ok((
@@ -1216,12 +1233,47 @@ fn load_all_files_maps(
     })?;
     for row in rows {
         let (id, path, lang) = row?;
+        // Index every slash-delimited suffix so `#include "sub/foo.hpp"` resolves in O(1).
+        insert_path_suffixes(&mut suffix_index, &path, id);
         file_by_path.insert(path.clone(), id);
         file_info_by_id.insert(id, (path, lang));
     }
-    let mut all_paths: Vec<String> = file_by_path.keys().cloned().collect();
-    all_paths.sort();
-    Ok((file_by_path, file_info_by_id, all_paths))
+    Ok((file_by_path, file_info_by_id, suffix_index))
+}
+
+fn insert_path_suffixes(index: &mut HashMap<String, Option<i64>>, path: &str, id: i64) {
+    let mut start = 0usize;
+    loop {
+        let suffix = &path[start..];
+        if !suffix.is_empty() {
+            match index.get_mut(suffix) {
+                Some(entry) => {
+                    if *entry != Some(id) {
+                        *entry = None;
+                    }
+                }
+                None => {
+                    index.insert(suffix.to_string(), Some(id));
+                }
+            }
+        }
+        match path[start..].find('/') {
+            Some(rel) => start += rel + 1,
+            None => break,
+        }
+    }
+}
+
+fn insert_qname_and_suffixes(set: &mut HashSet<String>, qname: &str) {
+    set.insert(qname.to_string());
+    let mut rest = qname;
+    while let Some((_, tail)) = rest.split_once("::") {
+        if tail.is_empty() {
+            break;
+        }
+        set.insert(tail.to_string());
+        rest = tail;
+    }
 }
 
 fn resolve_edges_incremental_in_tx(
@@ -1318,16 +1370,17 @@ fn resolve_edges_incremental_in_tx(
              WHERE kind = 'includes_file'",
         )?;
     } else if !updated_file_ids.is_empty() {
-        // Re-link any include_str! edge whose target file row was replaced (ON DELETE SET NULL).
+        // Re-link any include edge whose target file row was replaced (ON DELETE SET NULL),
+        // without re-evaluating permanently unresolved external/generated headers.
         push_edge_rows(
             "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence
              FROM edges
-             WHERE kind = 'includes_file' AND dst_file_id IS NULL",
+             WHERE kind = 'includes_file' AND dst_file_id IS NULL AND confidence != 'unresolved'",
         )?;
     }
 
     if !affected_edges.is_empty() {
-        let (file_by_path, file_info_by_id, all_paths) = if has_include_edges {
+        let (file_by_path, file_info_by_id, suffix_index) = if has_include_edges {
             load_all_files_maps(tx)?
         } else {
             let mut info: HashMap<i64, (String, String)> = HashMap::new();
@@ -1343,18 +1396,19 @@ fn resolve_edges_incremental_in_tx(
                     info.insert(fid, (path, lang));
                 }
             }
-            (HashMap::new(), info, Vec::new())
+            (HashMap::new(), info, HashMap::new())
         };
 
         let mut by_qualified: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
         let mut by_name: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
         if !lookup_names.is_empty() {
             let mut stmt = tx.prepare(
-                "SELECT s.id, s.file_id, f.path, f.language, s.name, s.qualified_name
+                "SELECT s.id, s.file_id, f.path, f.language, s.name, s.qualified_name, s.is_declaration
                  FROM symbols s
                  JOIN files f ON f.id = s.file_id
                  WHERE s.name IN (SELECT name FROM _cairn_lookup_names)
-                    OR s.qualified_name IN (SELECT name FROM _cairn_lookup_names)",
+                    OR s.qualified_name IN (SELECT name FROM _cairn_lookup_names)
+                 ORDER BY s.id ASC",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -1364,24 +1418,30 @@ fn resolve_edges_incremental_in_tx(
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)? != 0,
                 ))
             })?;
             for row in rows {
-                let (id, file_id, file_path, language, name, qualified_name) = row?;
+                let (id, file_id, file_path, language, name, qualified_name, is_declaration) =
+                    row?;
                 by_qualified
-                    .entry(qualified_name)
+                    .entry(qualified_name.clone())
                     .or_default()
                     .push(SymLookupEntry {
                         id,
                         file_id,
                         file_path: file_path.clone(),
                         language: language.clone(),
+                        qualified_name: qualified_name.clone(),
+                        is_declaration,
                     });
                 by_name.entry(name).or_default().push(SymLookupEntry {
                     id,
                     file_id,
                     file_path,
                     language,
+                    qualified_name,
+                    is_declaration,
                 });
             }
         }
@@ -1394,7 +1454,7 @@ fn resolve_edges_incremental_in_tx(
                 edge,
                 &file_info_by_id,
                 &file_by_path,
-                &all_paths,
+                &suffix_index,
                 &by_qualified,
                 &by_name,
             ) && (new_sym, new_file, new_conf) != (edge.old_sym, edge.old_file, edge.old_conf)
@@ -1413,15 +1473,16 @@ fn resolve_edges_incremental_in_tx(
 }
 
 fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
-    let (file_by_path, file_info_by_id, all_paths) = load_all_files_maps(tx)?;
+    let (file_by_path, file_info_by_id, suffix_index) = load_all_files_maps(tx)?;
 
     let mut by_qualified: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
     let mut by_name: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT s.id, s.file_id, f.path, f.language, s.name, s.qualified_name
+            "SELECT s.id, s.file_id, f.path, f.language, s.name, s.qualified_name, s.is_declaration
              FROM symbols s
-             JOIN files f ON f.id = s.file_id",
+             JOIN files f ON f.id = s.file_id
+             ORDER BY s.id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -1431,24 +1492,29 @@ fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)? != 0,
             ))
         })?;
         for row in rows {
-            let (id, file_id, file_path, language, name, qualified_name) = row?;
+            let (id, file_id, file_path, language, name, qualified_name, is_declaration) = row?;
             by_qualified
-                .entry(qualified_name)
+                .entry(qualified_name.clone())
                 .or_default()
                 .push(SymLookupEntry {
                     id,
                     file_id,
                     file_path: file_path.clone(),
                     language: language.clone(),
+                    qualified_name: qualified_name.clone(),
+                    is_declaration,
                 });
             by_name.entry(name).or_default().push(SymLookupEntry {
                 id,
                 file_id,
                 file_path,
                 language,
+                qualified_name,
+                is_declaration,
             });
         }
     }
@@ -1485,7 +1551,7 @@ fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
                 &edge,
                 &file_info_by_id,
                 &file_by_path,
-                &all_paths,
+                &suffix_index,
                 &by_qualified,
                 &by_name,
             ) && (new_sym, new_file, new_conf) != (edge.old_sym, edge.old_file, edge.old_conf)
@@ -1522,6 +1588,7 @@ fn map_symbol_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRecord> {
         doc: row.get(9)?,
         start_line: row.get(10)?,
         end_line: row.get(11)?,
+        is_declaration: row.get::<_, i64>(12)? != 0,
     })
 }
 
@@ -1621,6 +1688,15 @@ fn resolve_relative_path(src_file_path: &str, relative: &str) -> String {
     stack.join("/")
 }
 
+fn prefer_definitions<'a, T: HasSymInfo>(cands: &[&'a T]) -> Vec<&'a T> {
+    let defs: Vec<&'a T> = cands.iter().copied().filter(|c| !c.is_declaration()).collect();
+    if defs.is_empty() {
+        cands.to_vec()
+    } else {
+        defs
+    }
+}
+
 fn resolve_callable<T>(
     src_file_id: i64,
     src_path: &str,
@@ -1632,22 +1708,36 @@ fn resolve_callable<T>(
 where
     T: HasSymInfo,
 {
-    // 1. Exact match in by_qualified, strictly within the same language.
+    // 1. Exact match in by_qualified (or namespace-suffix fallback), strictly within same language.
+    let mut qual_cands: Vec<&T> = Vec::new();
     if let Some(cands) = by_qualified.get(dst_name) {
-        let same_lang: Vec<&T> = cands.iter().filter(|c| c.language() == src_lang).collect();
-        if same_lang.len() == 1 {
-            return (Some(same_lang[0].id()), None, Confidence::Exact);
-        }
-        if !same_lang.is_empty() {
-            let same_file: Vec<&&T> = same_lang
+        qual_cands.extend(cands.iter().filter(|c| c.language() == src_lang));
+    }
+    if qual_cands.is_empty()
+        && let Some((_, tail)) = dst_name.rsplit_once("::")
+        && let Some(cands) = by_name.get(tail)
+    {
+        let suffix = format!("::{dst_name}");
+        qual_cands.extend(
+            cands
                 .iter()
-                .filter(|c| c.file_id() == src_file_id)
-                .collect();
-            if same_file.len() == 1 {
-                return (Some(same_file[0].id()), None, Confidence::Exact);
-            }
-            return (Some(same_lang[0].id()), None, Confidence::Ambiguous);
+                .filter(|c| c.language() == src_lang && c.qualified_name().ends_with(&suffix)),
+        );
+    }
+    if !qual_cands.is_empty() {
+        let effective = prefer_definitions(&qual_cands);
+        if effective.len() == 1 {
+            return (Some(effective[0].id()), None, Confidence::Exact);
         }
+        let same_file: Vec<&T> = effective
+            .iter()
+            .copied()
+            .filter(|c| c.file_id() == src_file_id)
+            .collect();
+        if same_file.len() == 1 {
+            return (Some(same_file[0].id()), None, Confidence::Exact);
+        }
+        return (Some(effective[0].id()), None, Confidence::Ambiguous);
     }
 
     // 2. Match in by_name, strictly within the same language.
@@ -1660,42 +1750,46 @@ where
         return (None, None, Confidence::Unresolved);
     }
 
-    let same_file: Vec<&&T> = same_lang
+    let same_file: Vec<&T> = same_lang
         .iter()
+        .copied()
         .filter(|c| c.file_id() == src_file_id)
         .collect();
     if !same_file.is_empty() {
-        let conf = if same_file.len() == 1 {
+        let effective_local = prefer_definitions(&same_file);
+        let conf = if effective_local.len() == 1 {
             Confidence::Local
         } else {
             Confidence::Ambiguous
         };
-        return (Some(same_file[0].id()), None, conf);
+        return (Some(effective_local[0].id()), None, conf);
     }
 
+    let effective = prefer_definitions(&same_lang);
     let src_dir = parent_dir(src_path);
     if src_lang == "wgsl" {
-        if same_lang.len() == 1 {
-            return (Some(same_lang[0].id()), None, Confidence::Local);
+        if effective.len() == 1 {
+            return (Some(effective[0].id()), None, Confidence::Local);
         }
-        let same_dir: Vec<&&T> = same_lang
+        let same_dir: Vec<&T> = effective
             .iter()
+            .copied()
             .filter(|c| parent_dir(c.file_path()) == src_dir)
             .collect();
         if same_dir.len() == 1 {
             return (Some(same_dir[0].id()), None, Confidence::Local);
         }
-        return (Some(same_lang[0].id()), None, Confidence::Ambiguous);
+        return (Some(effective[0].id()), None, Confidence::Ambiguous);
     }
 
-    if same_lang.len() == 1 {
-        return (Some(same_lang[0].id()), None, Confidence::Exact);
+    if effective.len() == 1 {
+        return (Some(effective[0].id()), None, Confidence::Exact);
     }
     let src_top = top_dir(src_path);
-    let preferred = same_lang
+    let preferred = effective
         .iter()
         .find(|c| top_dir(c.file_path()) == src_top)
-        .unwrap_or(&same_lang[0]);
+        .unwrap_or(&effective[0]);
     (Some(preferred.id()), None, Confidence::Ambiguous)
 }
 
@@ -1704,6 +1798,8 @@ trait HasSymInfo {
     fn file_id(&self) -> i64;
     fn file_path(&self) -> &str;
     fn language(&self) -> &str;
+    fn qualified_name(&self) -> &str;
+    fn is_declaration(&self) -> bool;
 }
 
 impl<T: HasSymInfo> HasSymInfo for &T {
@@ -1719,6 +1815,12 @@ impl<T: HasSymInfo> HasSymInfo for &T {
     fn language(&self) -> &str {
         (*self).language()
     }
+    fn qualified_name(&self) -> &str {
+        (*self).qualified_name()
+    }
+    fn is_declaration(&self) -> bool {
+        (*self).is_declaration()
+    }
 }
 
 struct SymLookupEntry {
@@ -1726,6 +1828,8 @@ struct SymLookupEntry {
     file_id: i64,
     file_path: String,
     language: String,
+    qualified_name: String,
+    is_declaration: bool,
 }
 
 impl HasSymInfo for SymLookupEntry {
@@ -1740,6 +1844,12 @@ impl HasSymInfo for SymLookupEntry {
     }
     fn language(&self) -> &str {
         &self.language
+    }
+    fn qualified_name(&self) -> &str {
+        &self.qualified_name
+    }
+    fn is_declaration(&self) -> bool {
+        self.is_declaration
     }
 }
 
@@ -1758,6 +1868,7 @@ mod tests {
             doc: String::new(),
             start_line: start,
             end_line: end,
+            is_declaration: false,
         }
     }
 
@@ -1776,6 +1887,7 @@ mod tests {
                     doc: "computes bar".to_string(),
                     start_line: 7,
                     end_line: 10,
+                    is_declaration: false,
                 },
             ],
             edges: vec![],
@@ -2400,6 +2512,7 @@ mod tests {
                 doc: String::new(),
                 start_line: 1,
                 end_line: 3,
+                is_declaration: false,
             }],
             edges: vec![],
         };
@@ -2449,6 +2562,7 @@ mod tests {
                     doc: String::new(),
                     start_line: 1,
                     end_line: 2,
+                    is_declaration: false,
                 }],
                 edges: vec![],
             };
@@ -2500,6 +2614,7 @@ mod tests {
                     doc: "atmosphere atmosphere atmosphere".to_string(),
                     start_line: 1,
                     end_line: 10,
+                    is_declaration: false,
                 }],
                 edges: vec![],
             },
@@ -2521,6 +2636,7 @@ mod tests {
                     doc: "atmosphere test atmosphere".to_string(),
                     start_line: 1,
                     end_line: 10,
+                    is_declaration: false,
                 }],
                 edges: vec![],
             },
@@ -2542,6 +2658,7 @@ mod tests {
                     doc: String::new(),
                     start_line: 1,
                     end_line: 5,
+                    is_declaration: false,
                 }],
                 edges: vec![],
             },
@@ -2563,6 +2680,7 @@ mod tests {
                     doc: String::new(),
                     start_line: 1,
                     end_line: 8,
+                    is_declaration: false,
                 }],
                 edges: vec![],
             },
@@ -2584,6 +2702,7 @@ mod tests {
                     doc: String::new(),
                     start_line: 1,
                     end_line: 8,
+                    is_declaration: false,
                 }],
                 edges: vec![],
             },
@@ -2598,5 +2717,86 @@ mod tests {
         assert_eq!(hits[2].name, "Atmosphere");
         assert_eq!(hits[3].name, "atmosphere_fog_test");
         assert_eq!(hits[4].name, "AtmosphereFields");
+    }
+
+    #[test]
+    fn include_suffix_index_and_unresolved_skip() {
+        let mut db = Database::open_in_memory().unwrap();
+        let mk = |path: &str, includes: &[&str]| PendingFileUpdate {
+            path: path.to_string(),
+            lang: Language::Cpp,
+            mtime_ns: 1,
+            size_bytes: 10,
+            line_count: 3,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "f", "f", 1, 2)],
+                edges: includes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, inc)| ExtractedEdge {
+                        src_symbol_index: Some(0),
+                        dst_name: (*inc).to_string(),
+                        kind: EdgeKind::IncludesFile,
+                        line: i as u32 + 1,
+                    })
+                    .collect(),
+            },
+        };
+
+        let batch = vec![
+            mk("include/sub/hdr.hpp", &[]),
+            mk("a/dup.hpp", &[]),
+            mk("b/dup.hpp", &[]),
+            mk(
+                "src/main.cpp",
+                &["sub/hdr.hpp", "dup.hpp", "ext/missing.h"],
+            ),
+        ];
+        db.apply_scan_batch(&batch, &[], "/repo", 1).unwrap();
+
+        let main_sym = db
+            .find_symbols_by_name("f", Some("src/main.cpp"))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let out = db.outgoing_edges_for_symbol(main_sym.id).unwrap();
+        let find_e = |name: &str| out.iter().find(|e| e.dst_name == name).unwrap();
+
+        assert_eq!(find_e("sub/hdr.hpp").confidence, Confidence::Exact);
+        assert_eq!(
+            find_e("sub/hdr.hpp").dst_file_path.as_deref(),
+            Some("include/sub/hdr.hpp")
+        );
+        assert_eq!(find_e("dup.hpp").confidence, Confidence::Unresolved);
+        assert_eq!(find_e("ext/missing.h").confidence, Confidence::Unresolved);
+
+        // Incremental edit on an unrelated file must keep identical resolution results.
+        let edit = PendingFileUpdate {
+            mtime_ns: 2,
+            ..mk("include/sub/hdr.hpp", &[])
+        };
+        db.apply_scan_batch(&[edit], &[], "/repo", 2).unwrap();
+        let main_sym2 = db
+            .find_symbols_by_name("f", Some("src/main.cpp"))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let out2 = db.outgoing_edges_for_symbol(main_sym2.id).unwrap();
+        assert_eq!(
+            out2.iter()
+                .find(|e| e.dst_name == "sub/hdr.hpp")
+                .unwrap()
+                .confidence,
+            Confidence::Exact
+        );
+        assert_eq!(
+            out2.iter()
+                .find(|e| e.dst_name == "ext/missing.h")
+                .unwrap()
+                .confidence,
+            Confidence::Unresolved
+        );
     }
 }
