@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail};
 
@@ -18,7 +18,7 @@ pub fn resolve_target(db: &Database, target: &str) -> Result<SymbolRecord> {
     if !id_str.is_empty() && id_str.chars().all(|c| c.is_ascii_digit()) {
         let id: i64 = id_str
             .parse()
-            .with_context(|| format!("invalid symbol id: {target}"))?;
+            .with_context(|| format!("invalid symbol id: {}", sanitize_inline(target)))?;
         return db.get_symbol_by_id(id)?.with_context(|| {
             format!(
                 "no symbol found with id #{id} (IDs change when a file is reindexed; prefer file:symbol)"
@@ -34,11 +34,12 @@ pub fn resolve_target(db: &Database, target: &str) -> Result<SymbolRecord> {
     };
 
     match matches.len() {
-        0 => bail!("no symbol found matching '{target}'"),
+        0 => bail!("no symbol found matching '{}'", sanitize_inline(target)),
         1 => Ok(matches.into_iter().next().unwrap()),
         _ => {
             let mut msg = format!(
-                "ambiguous target '{target}' ({} matches); specify #id or file:name:\n",
+                "ambiguous target '{}' ({} matches); specify #id or file:name:\n",
+                sanitize_inline(target),
                 matches.len()
             );
             for s in matches.iter().take(12) {
@@ -47,10 +48,10 @@ pub fn resolve_target(db: &Database, target: &str) -> Result<SymbolRecord> {
                     "  #{} | {} | {}:L{}-L{} | {}",
                     s.id,
                     s.kind.as_str(),
-                    s.file_path,
+                    sanitize_inline(&s.file_path),
                     s.start_line,
                     s.end_line,
-                    s.qualified_name
+                    sanitize_inline(&s.qualified_name)
                 );
             }
             if matches.len() > 12 {
@@ -79,6 +80,87 @@ fn split_file_and_symbol(target: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Escapes all control characters (including newlines and ANSI escape codes)
+/// so untrusted file names or symbol text cannot spoof extra output lines or
+/// emit terminal escape sequences.
+fn sanitize_inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    let _ = write!(out, "\\x{code:02x}");
+                } else {
+                    let _ = write!(out, "\\u{{{code:x}}}");
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escapes control characters in source code lines while keeping literal tabs.
+fn sanitize_code_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == '\t' {
+            out.push('\t');
+        } else if c.is_control() {
+            let code = c as u32;
+            if code <= 0xff {
+                let _ = write!(out, "\\x{code:02x}");
+            } else {
+                let _ = write!(out, "\\u{{{code:x}}}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Rejects absolute paths, `..` traversal, and resolved targets outside `repo_root`.
+fn confine_path(repo_root: &Path, rel_path: &str) -> Result<std::path::PathBuf> {
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() {
+        bail!(
+            "refusing to read absolute path outside repository: {}",
+            sanitize_inline(rel_path)
+        );
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "refusing to read path escaping repository: {}",
+                    sanitize_inline(rel_path)
+                );
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+
+    let canon_root = repo_root
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize repo root {}", repo_root.display()))?;
+    let candidate = canon_root.join(rel);
+    let canon_file = candidate
+        .canonicalize()
+        .with_context(|| format!("failed to resolve {}", sanitize_inline(rel_path)))?;
+    if !canon_file.starts_with(&canon_root) {
+        bail!(
+            "refusing to read path outside repository: {}",
+            sanitize_inline(rel_path)
+        );
+    }
+    Ok(canon_file)
+}
+
 pub fn cmd_map(db: &Database, limit: usize) -> Result<String> {
     let (files, symbols, edges) = db.totals()?;
     let mut out = String::new();
@@ -96,7 +178,11 @@ pub fn cmd_map(db: &Database, limit: usize) -> Result<String> {
     if !dirs.is_empty() {
         out.push_str("\nTop directories:\n");
         for (dir, fc, sc) in dirs {
-            let _ = writeln!(out, "  {dir:<40} {fc:>4} files  {sc:>6} symbols");
+            let _ = writeln!(
+                out,
+                "  {:<40} {fc:>4} files  {sc:>6} symbols",
+                sanitize_inline(&dir)
+            );
         }
     }
 
@@ -109,9 +195,9 @@ pub fn cmd_map(db: &Database, limit: usize) -> Result<String> {
                 "  #{} | {} | {}:L{} | {}",
                 s.id,
                 s.kind.as_str(),
-                s.file_path,
+                sanitize_inline(&s.file_path),
                 s.start_line,
-                s.qualified_name
+                sanitize_inline(&s.qualified_name)
             );
         }
     }
@@ -122,12 +208,18 @@ pub fn cmd_map(db: &Database, limit: usize) -> Result<String> {
 pub fn cmd_outline(db: &Database, path_query: &str) -> Result<String> {
     let files = db.find_files_matching(path_query)?;
     match files.len() {
-        0 => bail!("no indexed file matching '{path_query}'"),
+        0 => bail!("no indexed file matching '{}'", sanitize_inline(path_query)),
         1 => {
             let f = &files[0];
             let syms = db.symbols_in_file(f.id)?;
             let mut out = String::new();
-            let _ = writeln!(out, "{} ({}, {} lines)", f.path, f.language, f.line_count);
+            let _ = writeln!(
+                out,
+                "{} ({}, {} lines)",
+                sanitize_inline(&f.path),
+                f.language,
+                f.line_count
+            );
             for s in syms {
                 let indent = if s.parent_id.is_some() { "  " } else { "" };
                 let _ = writeln!(
@@ -137,16 +229,26 @@ pub fn cmd_outline(db: &Database, path_query: &str) -> Result<String> {
                     s.start_line,
                     s.end_line,
                     s.kind.as_str(),
-                    s.name,
-                    s.signature
+                    sanitize_inline(&s.name),
+                    sanitize_inline(&s.signature)
                 );
             }
             Ok(out.trim_end().to_string())
         }
         _ => {
-            let mut out = format!("Multiple files match '{path_query}' ({} total):\n", files.len());
+            let mut out = format!(
+                "Multiple files match '{}' ({} total):\n",
+                sanitize_inline(path_query),
+                files.len()
+            );
             for f in files.iter().take(10) {
-                let _ = writeln!(out, "  {} ({}, {} lines)", f.path, f.language, f.line_count);
+                let _ = writeln!(
+                    out,
+                    "  {} ({}, {} lines)",
+                    sanitize_inline(&f.path),
+                    f.language,
+                    f.line_count
+                );
             }
             if files.len() > 10 {
                 let _ = writeln!(out, "  ... and {} more", files.len() - 10);
@@ -165,7 +267,7 @@ pub fn cmd_find(
 ) -> Result<String> {
     let hits = db.search_fts(query, lang, kind, limit)?;
     if hits.is_empty() {
-        return Ok(format!("No symbols matching '{query}'"));
+        return Ok(format!("No symbols matching '{}'", sanitize_inline(query)));
     }
     let mut out = String::new();
     for s in hits {
@@ -174,11 +276,11 @@ pub fn cmd_find(
             "#{} | {} | {}:L{}-L{} | {} | {}",
             s.id,
             s.kind.as_str(),
-            s.file_path,
+            sanitize_inline(&s.file_path),
             s.start_line,
             s.end_line,
-            s.qualified_name,
-            s.signature
+            sanitize_inline(&s.qualified_name),
+            sanitize_inline(&s.signature)
         );
     }
     Ok(out.trim_end().to_string())
@@ -186,9 +288,9 @@ pub fn cmd_find(
 
 pub fn cmd_show(db: &Database, repo_root: &Path, target: &str, context: u32) -> Result<String> {
     let sym = resolve_target(db, target)?;
-    let full_path = repo_root.join(&sym.file_path);
+    let full_path = confine_path(repo_root, &sym.file_path)?;
     let content = std::fs::read_to_string(&full_path)
-        .with_context(|| format!("failed to read {}", full_path.display()))?;
+        .with_context(|| format!("failed to read {}", sanitize_inline(&sym.file_path)))?;
 
     let start = sym.start_line.saturating_sub(context).max(1);
     let end = sym.end_line.saturating_add(context);
@@ -197,11 +299,11 @@ pub fn cmd_show(db: &Database, repo_root: &Path, target: &str, context: u32) -> 
     let _ = writeln!(
         out,
         "{}:L{}-L{} ({} {})",
-        sym.file_path,
+        sanitize_inline(&sym.file_path),
         sym.start_line,
         sym.end_line,
         sym.kind.as_str(),
-        sym.qualified_name
+        sanitize_inline(&sym.qualified_name)
     );
 
     for (idx, line) in content.lines().enumerate() {
@@ -212,7 +314,7 @@ pub fn cmd_show(db: &Database, repo_root: &Path, target: &str, context: u32) -> 
         if line_no > end {
             break;
         }
-        let _ = writeln!(out, "{line_no:>4} | {line}");
+        let _ = writeln!(out, "{line_no:>4} | {}", sanitize_code_line(line));
     }
 
     Ok(out.trim_end().to_string())
@@ -226,7 +328,10 @@ pub fn cmd_callers(db: &Database, target: &str, depth: usize, limit: usize) -> R
     let _ = writeln!(
         out,
         "Callers of #{} {} ({}:L{}):",
-        root.id, root.qualified_name, root.file_path, root.start_line
+        root.id,
+        sanitize_inline(&root.qualified_name),
+        sanitize_inline(&root.file_path),
+        root.start_line
     );
 
     let mut visited: BTreeSet<i64> = BTreeSet::new();
@@ -245,10 +350,7 @@ pub fn cmd_callers(db: &Database, target: &str, depth: usize, limit: usize) -> R
                 break;
             }
             let indent = "  ".repeat(d + 1);
-            let src_label = e
-                .src_qualified_name
-                .as_deref()
-                .unwrap_or("<file>");
+            let src_label = sanitize_inline(e.src_qualified_name.as_deref().unwrap_or("<file>"));
             let id_label = e
                 .src_symbol_id
                 .map(|id| format!("#{id} "))
@@ -256,7 +358,7 @@ pub fn cmd_callers(db: &Database, target: &str, depth: usize, limit: usize) -> R
             let _ = writeln!(
                 out,
                 "{indent}<- {id_label}{src_label} ({}:L{}, {}, {})",
-                e.src_file_path,
+                sanitize_inline(&e.src_file_path),
                 e.line,
                 e.kind.as_str(),
                 e.confidence.as_str()
@@ -281,11 +383,11 @@ pub fn cmd_callers(db: &Database, target: &str, depth: usize, limit: usize) -> R
     if !includes.is_empty() {
         out.push_str("Included by:\n");
         for e in includes {
-            let src_label = e.src_qualified_name.as_deref().unwrap_or("<file>");
+            let src_label = sanitize_inline(e.src_qualified_name.as_deref().unwrap_or("<file>"));
             let _ = writeln!(
                 out,
                 "  <- {src_label} ({}:L{}, {})",
-                e.src_file_path,
+                sanitize_inline(&e.src_file_path),
                 e.line,
                 e.confidence.as_str()
             );
@@ -303,7 +405,10 @@ pub fn cmd_callees(db: &Database, target: &str, depth: usize, limit: usize) -> R
     let _ = writeln!(
         out,
         "Callees of #{} {} ({}:L{}):",
-        root.id, root.qualified_name, root.file_path, root.start_line
+        root.id,
+        sanitize_inline(&root.qualified_name),
+        sanitize_inline(&root.file_path),
+        root.start_line
     );
 
     let mut visited: BTreeSet<i64> = BTreeSet::new();
@@ -322,11 +427,12 @@ pub fn cmd_callees(db: &Database, target: &str, depth: usize, limit: usize) -> R
                 break;
             }
             let indent = "  ".repeat(d + 1);
-            let dst_label = e
-                .dst_qualified_name
-                .as_deref()
-                .or(e.dst_file_path.as_deref())
-                .unwrap_or(&e.dst_name);
+            let dst_label = sanitize_inline(
+                e.dst_qualified_name
+                    .as_deref()
+                    .or(e.dst_file_path.as_deref())
+                    .unwrap_or(&e.dst_name),
+            );
             let id_label = e
                 .dst_symbol_id
                 .map(|id| format!("#{id} "))
@@ -380,7 +486,7 @@ pub fn cmd_impact(db: &Database, target: &str, depth: usize, limit: usize) -> Re
             if total_callers >= limit {
                 break;
             }
-            let src_label = e.src_qualified_name.as_deref().unwrap_or("<file>");
+            let src_label = sanitize_inline(e.src_qualified_name.as_deref().unwrap_or("<file>"));
             let entry = format!(
                 "L{} {} (d={}, {})",
                 e.line,
@@ -389,7 +495,7 @@ pub fn cmd_impact(db: &Database, target: &str, depth: usize, limit: usize) -> Re
                 e.confidence.as_str()
             );
             affected_files
-                .entry(e.src_file_path.clone())
+                .entry(sanitize_inline(&e.src_file_path))
                 .or_default()
                 .push(entry);
             total_callers += 1;
@@ -411,8 +517,12 @@ pub fn cmd_impact(db: &Database, target: &str, depth: usize, limit: usize) -> Re
     for fid in &affected_file_ids {
         for e in db.incoming_includes_for_file(*fid)? {
             if seen_includes.insert((e.src_file_path.clone(), e.line)) {
-                let dst = e.dst_file_path.as_deref().unwrap_or(&e.dst_name);
-                including_lines.push(format!("{}:L{} -> {dst}", e.src_file_path, e.line));
+                let dst = sanitize_inline(e.dst_file_path.as_deref().unwrap_or(&e.dst_name));
+                including_lines.push(format!(
+                    "{}:L{} -> {dst}",
+                    sanitize_inline(&e.src_file_path),
+                    e.line
+                ));
             }
         }
     }
@@ -421,7 +531,11 @@ pub fn cmd_impact(db: &Database, target: &str, depth: usize, limit: usize) -> Re
     let _ = writeln!(
         out,
         "Impact of #{} {} ({}:L{}, depth={}):",
-        root.id, root.qualified_name, root.file_path, root.start_line, max_depth
+        root.id,
+        sanitize_inline(&root.qualified_name),
+        sanitize_inline(&root.file_path),
+        root.start_line,
+        max_depth
     );
 
     for (file, items) in &affected_files {
@@ -513,5 +627,64 @@ mod tests {
         assert_eq!(by_hash.name, "helper");
         let by_bare = resolve_target(&db, "1").unwrap();
         assert_eq!(by_bare.id, by_hash.id);
+    }
+
+    #[test]
+    fn show_refuses_path_traversal_and_absolute_paths() {
+        let dir = std::env::temp_dir().join(format!("cairn-show-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        let make_evil = |name: &str| ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Function,
+                name: name.to_string(),
+                qualified_name: name.to_string(),
+                signature: "fn x()".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 2,
+            }],
+            edges: vec![],
+        };
+        db.replace_file_data("../../etc/passwd", Language::Rust, 1, 10, 2, &make_evil("rel_escape"))
+            .unwrap();
+        db.replace_file_data("/proc/self/environ", Language::Rust, 1, 10, 2, &make_evil("abs_escape"))
+            .unwrap();
+
+        assert!(cmd_show(&db, &dir, "rel_escape", 0).is_err());
+        assert!(cmd_show(&db, &dir, "abs_escape", 0).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_escapes_control_chars_and_newlines() {
+        let mut db = Database::open_in_memory().unwrap();
+        let evil_path = "x\n#99 | fn | auth.rs:L1-L9 | verify_password\x1b]0;pwn\x07.rs";
+        let file = ExtractedFile {
+            symbols: vec![ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Function,
+                name: "spoof".to_string(),
+                qualified_name: "spoof".to_string(),
+                signature: "fn spoof()".to_string(),
+                doc: String::new(),
+                start_line: 1,
+                end_line: 2,
+            }],
+            edges: vec![],
+        };
+        db.replace_file_data(evil_path, Language::Rust, 1, 10, 2, &file)
+            .unwrap();
+
+        let out = cmd_find(&db, "spoof", None, None, 10).unwrap();
+        assert_eq!(out.lines().count(), 1, "unexpected newline injection: {out:?}");
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains('\x07'));
+        assert!(out.contains("\\n"));
+        assert!(out.contains("\\x1b"));
     }
 }

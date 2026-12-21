@@ -12,25 +12,53 @@ use crate::scanner;
 pub fn run_mcp_server(repo_root: &Path, db: &mut Database, auto_refresh: bool) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = io::BufWriter::new(stdout.lock());
+    let mut buf = Vec::new();
 
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
+    loop {
+        buf.clear();
+        let n = match reader.read_until(b'\n', &mut buf) {
+            Ok(n) => n,
             Err(err) => {
                 eprintln!("cairn mcp: stdin read error: {err}");
                 break;
             }
         };
-        if line.trim().is_empty() {
-            continue;
+        if n == 0 {
+            break;
         }
-        if let Some(resp) = handle_json_rpc_line(&line, repo_root, db, auto_refresh) {
+        if let Some(resp) = handle_json_rpc_bytes(&buf, repo_root, db, auto_refresh) {
             writeln!(out, "{resp}")?;
             out.flush()?;
         }
     }
     Ok(())
+}
+
+pub fn handle_json_rpc_bytes(
+    raw: &[u8],
+    repo_root: &Path,
+    db: &mut Database,
+    auto_refresh: bool,
+) -> Option<String> {
+    let line = match std::str::from_utf8(raw) {
+        Ok(s) => s,
+        Err(err) => {
+            return Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("invalid UTF-8: {err}") }
+                })
+                .to_string(),
+            );
+        }
+    };
+    if line.trim().is_empty() {
+        return None;
+    }
+    handle_json_rpc_line(line, repo_root, db, auto_refresh)
 }
 
 pub fn handle_json_rpc_line(
@@ -53,11 +81,13 @@ pub fn handle_json_rpc_line(
         }
     };
 
+    // Per JSON-RPC 2.0, messages without an `id` field are notifications
+    // and MUST NOT receive a response.
+    let id = req.get("id")?.clone();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     if method.starts_with("notifications/") {
         return None;
     }
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
 
     let result = match method {
         "initialize" => Ok(json!({
@@ -75,20 +105,24 @@ pub fn handle_json_rpc_line(
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
-            if auto_refresh
-                && let Err(err) = scanner::scan_repo(repo_root, db, false)
-            {
-                eprintln!("cairn mcp: auto-refresh error: {err}");
-            }
+            if !is_known_tool(name) {
+                Err((-32602, format!("unknown tool: {name}")))
+            } else {
+                if auto_refresh
+                    && let Err(err) = scanner::scan_repo(repo_root, db, false)
+                {
+                    eprintln!("cairn mcp: auto-refresh error: {err}");
+                }
 
-            match dispatch_tool(name, &args, repo_root, db) {
-                Ok(text) => Ok(json!({
-                    "content": [{ "type": "text", "text": text }]
-                })),
-                Err(err) => Ok(json!({
-                    "content": [{ "type": "text", "text": err.to_string() }],
-                    "isError": true
-                })),
+                match dispatch_tool(name, &args, repo_root, db) {
+                    Ok(text) => Ok(json!({
+                        "content": [{ "type": "text", "text": text }]
+                    })),
+                    Err(err) => Ok(json!({
+                        "content": [{ "type": "text", "text": err.to_string() }],
+                        "isError": true
+                    })),
+                }
             }
         }
         other => Err((-32601, format!("method not found: {other}"))),
@@ -107,6 +141,19 @@ pub fn handle_json_rpc_line(
         }),
     };
     Some(response.to_string())
+}
+
+fn is_known_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "cairn_map"
+            | "cairn_outline"
+            | "cairn_find"
+            | "cairn_show"
+            | "cairn_callers"
+            | "cairn_callees"
+            | "cairn_impact"
+    )
 }
 
 fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> Result<String> {
@@ -307,6 +354,15 @@ mod tests {
         );
         assert!(notif_resp.is_none());
 
+        // Any message without `id` must return None (JSON-RPC 2.0 notification).
+        let arbitrary_notif = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","method":"ping"}"#,
+            root,
+            &mut db,
+            false,
+        );
+        assert!(arbitrary_notif.is_none());
+
         let list_resp = handle_json_rpc_line(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
             root,
@@ -347,5 +403,21 @@ mod tests {
         .unwrap();
         let bad_kind_val: Value = serde_json::from_str(&bad_kind).unwrap();
         assert_eq!(bad_kind_val["result"]["isError"], true);
+
+        // Unknown tool must return JSON-RPC error -32602.
+        let unknown_tool = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"does_not_exist","arguments":{}}}"#,
+            root,
+            &mut db,
+            false,
+        )
+        .unwrap();
+        let unknown_val: Value = serde_json::from_str(&unknown_tool).unwrap();
+        assert_eq!(unknown_val["error"]["code"], -32602);
+
+        // Invalid UTF-8 bytes must return -32700 parse error without crashing.
+        let bad_utf8 = handle_json_rpc_bytes(b"\xff\xfe\n", root, &mut db, false).unwrap();
+        let bad_utf8_val: Value = serde_json::from_str(&bad_utf8).unwrap();
+        assert_eq!(bad_utf8_val["error"]["code"], -32700);
     }
 }

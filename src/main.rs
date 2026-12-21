@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
-use cairn::db::Database;
+use cairn::db::{Database, default_db_path};
 use cairn::mcp;
 use cairn::model::{Language, SymbolKind};
 use cairn::query;
@@ -16,7 +16,7 @@ struct Cli {
     #[arg(long, global = true, default_value = ".")]
     repo: PathBuf,
 
-    /// Path to SQLite index DB (defaults to <repo>/.cairn/index.db)
+    /// Path to SQLite index DB (defaults to $XDG_CACHE_HOME/cairn/<hash>.db)
     #[arg(long, global = true)]
     db: Option<PathBuf>,
 
@@ -91,13 +91,14 @@ enum Command {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let repo_root = cli
-        .repo
-        .canonicalize()
-        .unwrap_or_else(|_| cli.repo.clone());
-    let db_path = cli
-        .db
-        .unwrap_or_else(|| repo_root.join(".cairn").join("index.db"));
+    if !cli.repo.is_dir() {
+        bail!(
+            "repository path does not exist or is not a directory: {}",
+            cli.repo.display()
+        );
+    }
+    let repo_root = cli.repo.canonicalize()?;
+    let db_path = cli.db.unwrap_or_else(|| default_db_path(&repo_root));
     let mut db = Database::open(&db_path)?;
 
     match cli.command {
@@ -130,10 +131,9 @@ fn main() -> Result<()> {
         } => {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
             let lang_filter = match lang {
-                Some(ref s) => Some(
-                    Language::from_str_loose(s)
-                        .ok_or_else(|| anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, or python)"))?,
-                ),
+                Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, or python)")
+                })?),
                 None => None,
             };
             let kind_filter = match kind {
