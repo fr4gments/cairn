@@ -647,7 +647,7 @@ impl Database {
     ) -> Result<Vec<SymbolRecord>> {
         let fts_query = build_fts_query(query);
         if let Some(ref fts_q) = fts_query {
-            let results = self.search_fts_raw(fts_q, lang, kind, limit)?;
+            let results = self.search_fts_raw(fts_q, query.trim(), lang, kind, limit)?;
             if !results.is_empty() {
                 return Ok(results);
             }
@@ -667,7 +667,7 @@ impl Database {
             return Ok(strict);
         }
         if let Some(or_q) = build_fts_or_query(query) {
-            return self.search_fts_raw(&or_q, lang, kind, limit);
+            return self.search_fts_raw(&or_q, query.trim(), lang, kind, limit);
         }
         Ok(Vec::new())
     }
@@ -675,6 +675,7 @@ impl Database {
     fn search_fts_raw(
         &self,
         fts_query: &str,
+        raw_query: &str,
         lang: Option<Language>,
         kind: Option<SymbolKind>,
         limit: usize,
@@ -691,11 +692,19 @@ impl Database {
              WHERE symbols_fts MATCH ?1
                AND (?2 IS NULL OR f.language = ?2)
                AND (?3 IS NULL OR s.kind = ?3)
-             ORDER BY bm25(symbols_fts) ASC, s.name ASC
+             ORDER BY
+                 CASE
+                     WHEN s.name = ?5 OR s.qualified_name = ?5 THEN 0
+                     WHEN LOWER(s.name) = LOWER(?5) OR LOWER(s.qualified_name) = LOWER(?5) THEN 1
+                     ELSE 2
+                 END ASC,
+                 CASE WHEN s.kind = 'impl' THEN 1 ELSE 0 END ASC,
+                 bm25(symbols_fts, 0.0, 10.0, 8.0, 3.0, 1.0, 1.0) ASC,
+                 s.name ASC
              LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            params![fts_query, lang_str, kind_str, limit as i64],
+            params![fts_query, lang_str, kind_str, limit as i64, raw_query],
             map_symbol_row,
         )?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -721,8 +730,14 @@ impl Database {
              WHERE (s.qualified_name LIKE ?1 ESCAPE '\\' OR s.name LIKE ?1 ESCAPE '\\' OR s.signature LIKE ?1 ESCAPE '\\' OR s.doc LIKE ?1 ESCAPE '\\' OR f.path LIKE ?1 ESCAPE '\\')
                AND (?2 IS NULL OR f.language = ?2)
                AND (?3 IS NULL OR s.kind = ?3)
-             ORDER BY CASE WHEN s.name = ?4 THEN 0 WHEN s.qualified_name = ?4 THEN 1 ELSE 2 END,
-                      f.path ASC, s.start_line ASC
+             ORDER BY
+                 CASE
+                     WHEN s.name = ?4 OR s.qualified_name = ?4 THEN 0
+                     WHEN LOWER(s.name) = LOWER(?4) OR LOWER(s.qualified_name) = LOWER(?4) THEN 1
+                     ELSE 2
+                 END ASC,
+                 CASE WHEN s.kind = 'impl' THEN 1 ELSE 0 END ASC,
+                 f.path ASC, s.start_line ASC
              LIMIT ?5",
         )?;
         let rows = stmt.query_map(
@@ -2464,5 +2479,124 @@ mod tests {
         assert_eq!(file_count, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fts_ranks_exact_symbol_names_before_prefix_and_impl() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.replace_file_data(
+            "proto4/fields.rs",
+            Language::Rust,
+            1,
+            50,
+            10,
+            &ExtractedFile {
+                symbols: vec![ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Impl,
+                    name: "AtmosphereFields".to_string(),
+                    qualified_name: "AtmosphereFields".to_string(),
+                    signature: "impl AtmosphereFields".to_string(),
+                    doc: "atmosphere atmosphere atmosphere".to_string(),
+                    start_line: 1,
+                    end_line: 10,
+                }],
+                edges: vec![],
+            },
+        )
+        .unwrap();
+        db.replace_file_data(
+            "proto4/atmosphere_tests.rs",
+            Language::Rust,
+            1,
+            50,
+            10,
+            &ExtractedFile {
+                symbols: vec![ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "atmosphere_fog_test".to_string(),
+                    qualified_name: "atmosphere_fog_test".to_string(),
+                    signature: "fn atmosphere_fog_test()".to_string(),
+                    doc: "atmosphere test atmosphere".to_string(),
+                    start_line: 1,
+                    end_line: 10,
+                }],
+                edges: vec![],
+            },
+        )
+        .unwrap();
+        db.replace_file_data(
+            "proto5/types.rs",
+            Language::Rust,
+            1,
+            30,
+            5,
+            &ExtractedFile {
+                symbols: vec![ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Struct,
+                    name: "Atmosphere".to_string(),
+                    qualified_name: "Atmosphere".to_string(),
+                    signature: "pub struct Atmosphere".to_string(),
+                    doc: String::new(),
+                    start_line: 1,
+                    end_line: 5,
+                }],
+                edges: vec![],
+            },
+        )
+        .unwrap();
+        db.replace_file_data(
+            "proto5/atmo.wgsl",
+            Language::Wgsl,
+            1,
+            40,
+            8,
+            &ExtractedFile {
+                symbols: vec![ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "atmosphere".to_string(),
+                    qualified_name: "atmosphere".to_string(),
+                    signature: "fn atmosphere() -> vec3f".to_string(),
+                    doc: String::new(),
+                    start_line: 1,
+                    end_line: 8,
+                }],
+                edges: vec![],
+            },
+        )
+        .unwrap();
+        db.replace_file_data(
+            "proto5/site.rs",
+            Language::Rust,
+            1,
+            40,
+            8,
+            &ExtractedFile {
+                symbols: vec![ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Method,
+                    name: "atmosphere".to_string(),
+                    qualified_name: "Site::atmosphere".to_string(),
+                    signature: "fn atmosphere(&self)".to_string(),
+                    doc: String::new(),
+                    start_line: 1,
+                    end_line: 8,
+                }],
+                edges: vec![],
+            },
+        )
+        .unwrap();
+
+        let hits = db.search_fts("atmosphere", None, None, 5).unwrap();
+        assert_eq!(hits.len(), 5);
+        let top2: Vec<&str> = hits[..2].iter().map(|s| s.file_path.as_str()).collect();
+        assert!(top2.contains(&"proto5/atmo.wgsl"), "got: {top2:?}");
+        assert!(top2.contains(&"proto5/site.rs"), "got: {top2:?}");
+        assert_eq!(hits[2].name, "Atmosphere");
+        assert_eq!(hits[3].name, "atmosphere_fog_test");
+        assert_eq!(hits[4].name, "AtmosphereFields");
     }
 }
