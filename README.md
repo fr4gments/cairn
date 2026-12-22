@@ -9,7 +9,7 @@ Instead of burning thousands of tokens reading entire 1,000+ line source files j
 - **Cross-file Rust ↔ WGSL linking** — resolves `include_str!`, `include_bytes!`, `include!` (including nested calls inside `concat!(...)`) and links WGSL calls across concatenated shader modules.
 - **Dual interface** — compact plain-text CLI and stdio JSON-RPC 2.0 **MCP server** sharing the same query engine.
 
-## Status (v0.5)
+## Status (v0.6)
 
 Supported languages:
 - **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting), `use` imports, and `include_*!` links.
@@ -88,6 +88,10 @@ cairn --repo /path/to/repo callees cliff
 
 # Transitive blast radius grouped by file
 cairn --repo /path/to/repo impact painted_incidence
+cairn --repo /path/to/repo impact --diff
+cairn --repo /path/to/repo impact --diff --staged
+cairn --repo /path/to/repo impact --diff --base main        # working tree vs main
+cairn --repo /path/to/repo impact --diff --base main...HEAD # only what the branch changed
 
 # Coupling and size hotspots (fan-in, fan-out, line count) plus largest files
 cairn --repo /path/to/repo hotspots
@@ -116,7 +120,7 @@ Before executing a query, `cairn` compares each file's `(mtime, size)` against i
 
 ## MCP Server Setup
 
-Run `cairn` as a stdio MCP server exposing 9 tools (`cairn_map`, `cairn_outline`, `cairn_find`, `cairn_show`, `cairn_callers`, `cairn_callees`, `cairn_impact`, `cairn_hotspots`, `cairn_explore`):
+Run `cairn` as a stdio MCP server exposing 10 tools (`cairn_map`, `cairn_outline`, `cairn_find`, `cairn_show`, `cairn_callers`, `cairn_callees`, `cairn_impact`, `cairn_diff_impact`, `cairn_hotspots`, `cairn_explore`):
 
 ```json
 {
@@ -138,6 +142,7 @@ Before reading large `.rs`, `.wgsl`, `.py`, `.cpp`/`.hpp`, `.js`/`.jsx`, or `.ts
 - `cairn find <query>` / `cairn outline <file>`
 - `cairn show <file:symbol>` (reads only the symbol's exact lines; prefer `file:symbol` over `#id`)
 - `cairn callers <symbol>` / `cairn callees <symbol>` / `cairn impact <symbol>`
+- `cairn impact --diff [--staged | --base <ref>]` (aggregated blast radius of modified symbols from `git diff`)
 - `cairn hotspots [--by score|fan-in|fan-out|size]` (coupling and size radar)
 ```
 
@@ -159,6 +164,7 @@ Before reading large `.rs`, `.wgsl`, `.py`, `.cpp`/`.hpp`, `.js`/`.jsx`, or `.ts
 - `src/extract/` — pluggable tree-sitter extractors (`rust.rs`, `wgsl.rs`, `python.rs`, `cpp.rs`, `js.rs`).
 - `src/db.rs` — SQLite schema (`meta`, `files`, `symbols`, `edges`, `symbols_fts` FTS5) + cross-file edge resolver.
 - `src/scanner.rs` — `.gitignore`-aware incremental scanner (`ignore` crate).
+- `src/git.rs` — hardened `git diff` runner and unified-diff hunk parser.
 - `src/query.rs` — target resolver and compact plain-text formatters.
 - `src/mcp.rs` — newline-delimited JSON-RPC 2.0 MCP server over stdio.
 - `src/main.rs` — `clap` CLI entrypoint.

@@ -143,7 +143,7 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
     })
 }
 
-fn is_skipped_path(repo_root: &Path, rel_path: &str) -> bool {
+pub(crate) fn is_skipped_path(repo_root: &Path, rel_path: &str) -> bool {
     const ALWAYS_SKIP: &[&str] = &[
         ".cairn",
         "__pycache__",

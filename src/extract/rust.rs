@@ -26,9 +26,13 @@ impl LanguageExtractor for RustExtractor {
             source,
             file: ExtractedFile::default(),
             seen_edges: HashSet::new(),
+            std_names: HashSet::new(),
+            inline_mods: HashSet::new(),
+            relative_calls: Vec::new(),
         };
 
         ctx.walk_iterative(tree.root_node());
+        ctx.qualify_relative_calls();
         Ok(ctx.file)
     }
 }
@@ -40,6 +44,8 @@ struct WalkFrame<'tree> {
     parent_symbol_index: Option<usize>,
     current_impl_type: Option<Rc<str>>,
     enclosing_callable_index: Option<usize>,
+    /// Number of enclosing inline `mod name { ... }` blocks.
+    inline_depth: usize,
     depth: usize,
     doc: String,
 }
@@ -48,6 +54,21 @@ struct WalkCtx<'a> {
     source: &'a str,
     file: ExtractedFile,
     seen_edges: HashSet<(Option<usize>, EdgeKind, String, u32)>,
+    /// Lowercase names bound by `use std::...` (`fs` for `use std::fs;`).
+    std_names: HashSet<String>,
+    /// Names of the inline `mod name { ... }` blocks of this file.
+    inline_mods: HashSet<String>,
+    /// `(edge index, first path segment)` of module calls such as `fs::read()`, whose meaning
+    /// depends on the `use` and `mod` items of the whole file.
+    relative_calls: Vec<(usize, String)>,
+}
+
+/// Callee name of a scoped call.
+#[derive(Debug, PartialEq)]
+struct ScopedCall {
+    dst: String,
+    /// First path segment when `dst` is a `module::function` relative to this file.
+    relative_to: Option<String>,
 }
 
 impl<'a> WalkCtx<'a> {
@@ -59,6 +80,7 @@ impl<'a> WalkCtx<'a> {
             parent_symbol_index: None,
             current_impl_type: None,
             enclosing_callable_index: None,
+            inline_depth: 0,
             depth: 0,
             doc: String::new(),
         }];
@@ -68,6 +90,7 @@ impl<'a> WalkCtx<'a> {
             let parent_symbol_index = frame.parent_symbol_index;
             let current_impl_type = frame.current_impl_type;
             let enclosing_callable_index = frame.enclosing_callable_index;
+            let inline_depth = frame.inline_depth;
             let depth = frame.depth;
             let doc = frame.doc;
 
@@ -115,6 +138,7 @@ impl<'a> WalkCtx<'a> {
                                 parent_symbol_index: Some(idx),
                                 current_impl_type,
                                 enclosing_callable_index: Some(idx),
+                                inline_depth,
                                 depth: depth + 1,
                                 doc: String::new(),
                             });
@@ -145,6 +169,7 @@ impl<'a> WalkCtx<'a> {
                             parent_symbol_index: idx.or(parent_symbol_index),
                             current_impl_type,
                             enclosing_callable_index: idx.or(enclosing_callable_index),
+                            inline_depth,
                             depth: depth + 1,
                             doc: String::new(),
                         });
@@ -162,6 +187,7 @@ impl<'a> WalkCtx<'a> {
                             parent_symbol_index: idx.or(parent_symbol_index),
                             current_impl_type,
                             enclosing_callable_index: idx.or(enclosing_callable_index),
+                            inline_depth,
                             depth: depth + 1,
                             doc: String::new(),
                         });
@@ -195,6 +221,7 @@ impl<'a> WalkCtx<'a> {
                                 parent_symbol_index: Some(idx),
                                 current_impl_type: Some(Rc::from(truncate_name(&name))),
                                 enclosing_callable_index: None,
+                                inline_depth,
                                 depth: depth + 1,
                                 doc: String::new(),
                             });
@@ -208,6 +235,10 @@ impl<'a> WalkCtx<'a> {
                         .and_then(|n| self.node_text(n))
                         .unwrap_or_default();
                     if !name.is_empty() {
+                        let body = node.child_by_field_name("body");
+                        if body.is_some() {
+                            self.inline_mods.insert(name.clone());
+                        }
                         let idx = self.push_symbol(
                             node,
                             parent_symbol_index,
@@ -218,13 +249,14 @@ impl<'a> WalkCtx<'a> {
                             false,
                         );
                         if depth < MAX_AST_DEPTH
-                            && let Some(body) = node.child_by_field_name("body")
+                            && let Some(body) = body
                         {
                             stack.push(WalkFrame {
                                 node: body,
                                 parent_symbol_index: Some(idx),
                                 current_impl_type: None,
                                 enclosing_callable_index: None,
+                                inline_depth: inline_depth + 1,
                                 depth: depth + 1,
                                 doc: String::new(),
                             });
@@ -276,6 +308,7 @@ impl<'a> WalkCtx<'a> {
                             parent_symbol_index: idx,
                             current_impl_type: next_impl_type,
                             enclosing_callable_index: None,
+                            inline_depth,
                             depth: depth + 1,
                             doc: String::new(),
                         });
@@ -297,17 +330,12 @@ impl<'a> WalkCtx<'a> {
                             }
                             "scoped_identifier" => {
                                 if let Some(raw) = self.node_text(func_node) {
-                                    let dst = rewrite_scoped_call(
+                                    let call = rewrite_scoped_call(
                                         &raw,
                                         current_impl_type.as_deref(),
+                                        inline_depth,
                                     );
-                                    let tail = dst.rsplit("::").next().unwrap_or(&dst);
-                                    if !dst.is_empty()
-                                        && !is_noisy_call(&dst)
-                                        && !is_noisy_call(tail)
-                                    {
-                                        self.push_edge(src, dst, EdgeKind::Calls, line);
-                                    }
+                                    self.push_scoped_call(src, call, line);
                                 }
                             }
                             "field_expression" => {
@@ -343,13 +371,23 @@ impl<'a> WalkCtx<'a> {
                             } else if macro_name == "concat" {
                                 self.extract_nested_includes(tt, src);
                             } else {
-                                self.extract_macro_calls(tt, src, current_impl_type.as_deref());
+                                self.extract_macro_calls(
+                                    tt,
+                                    src,
+                                    current_impl_type.as_deref(),
+                                    inline_depth,
+                                );
                             }
                         }
                     }
                     continue;
                 }
                 "use_declaration" => {
+                    if let Some(arg) = node.child_by_field_name("argument")
+                        && let Some(text) = self.source.get(arg.start_byte()..arg.end_byte())
+                    {
+                        collect_std_names(text, None, false, 0, &mut self.std_names);
+                    }
                     if let Some(raw) = self.node_text(node) {
                         let cleaned = clean_use_path(&raw);
                         if !cleaned.is_empty() {
@@ -389,6 +427,7 @@ impl<'a> WalkCtx<'a> {
                     parent_symbol_index,
                     current_impl_type: current_impl_type.clone(),
                     enclosing_callable_index,
+                    inline_depth,
                     depth: next_depth,
                     doc: child_doc,
                 });
@@ -467,6 +506,37 @@ impl<'a> WalkCtx<'a> {
                 kind,
                 line,
             });
+        }
+    }
+
+    fn push_scoped_call(&mut self, src: Option<usize>, call: ScopedCall, line: u32) {
+        let tail = call.dst.rsplit("::").next().unwrap_or(&call.dst);
+        if call.dst.is_empty() || is_noisy_call(&call.dst) || is_noisy_call(tail) {
+            return;
+        }
+        let idx = self.file.edges.len();
+        self.push_edge(src, call.dst, EdgeKind::Calls, line);
+        if self.file.edges.len() > idx
+            && let Some(first) = call.relative_to
+        {
+            self.relative_calls.push((idx, first));
+        }
+    }
+
+    /// Spells out the calls whose module is the standard library (`std::fs::read`) or an inline
+    /// module of this file (`self::inner::f`), so they are never linked to a file `fs.rs` or
+    /// `inner.rs`. Runs last, because `use` and `mod` items may follow the calls.
+    fn qualify_relative_calls(&mut self) {
+        for (idx, first) in std::mem::take(&mut self.relative_calls) {
+            let prefix = if self.inline_mods.contains(&first) {
+                "self"
+            } else if self.std_names.contains(&first) {
+                "std"
+            } else {
+                continue;
+            };
+            let edge = &mut self.file.edges[idx];
+            edge.dst_name = format!("{prefix}::{}", edge.dst_name);
         }
     }
 
@@ -552,6 +622,7 @@ impl<'a> WalkCtx<'a> {
         root_tt: Node,
         src: Option<usize>,
         current_impl_type: Option<&str>,
+        inline_depth: usize,
     ) {
         let mut stack = vec![root_tt];
         while let Some(tt) = stack.pop() {
@@ -589,19 +660,30 @@ impl<'a> WalkCtx<'a> {
                 {
                     let line = ch.start_position().row as u32 + 1;
                     let name = self.node_text(ch).unwrap_or_default();
-                    let dst = if i >= 2
+                    let call = if i >= 2
                         && children[i - 1].kind() == "::"
                         && children[i - 2].kind() == "identifier"
                     {
-                        let prefix = self.node_text(children[i - 2]).unwrap_or_default();
-                        rewrite_scoped_call(&format!("{prefix}::{name}"), current_impl_type)
+                        // Walk back to the start of the path: `std::fs::read(...)`.
+                        let mut start = i - 2;
+                        while start >= 2
+                            && children[start - 1].kind() == "::"
+                            && matches!(
+                                children[start - 2].kind(),
+                                "identifier" | "self" | "super" | "crate"
+                            )
+                        {
+                            start -= 2;
+                        }
+                        let raw = self
+                            .source
+                            .get(children[start].start_byte()..ch.end_byte())
+                            .unwrap_or_default();
+                        rewrite_scoped_call(raw, current_impl_type, inline_depth)
                     } else {
-                        name
+                        ScopedCall { dst: name, relative_to: None }
                     };
-                    let tail = dst.rsplit("::").next().unwrap_or(&dst);
-                    if !dst.is_empty() && !is_noisy_call(&dst) && !is_noisy_call(tail) {
-                        self.push_edge(src, dst, EdgeKind::Calls, line);
-                    }
+                    self.push_scoped_call(src, call, line);
                     stack.push(children[i + 1]);
                     i += 2;
                     continue;
@@ -725,14 +807,24 @@ fn base_type_name(raw: &str) -> String {
         .to_string()
 }
 
-fn rewrite_scoped_call(raw: &str, current_impl_type: Option<&str>) -> String {
+/// Shortens a call path to `module::function` or `Type::method`, keeping what the resolver
+/// needs to find the right file:
+/// - `std::fs::read` keeps its `std::` prefix;
+/// - `super::f` becomes `self::f` when `super` is still in this file, i.e. inside an inline
+///   `mod tests { ... }`; the levels that leave the file are kept (`super::super::f`).
+fn rewrite_scoped_call(
+    raw: &str,
+    current_impl_type: Option<&str>,
+    inline_depth: usize,
+) -> ScopedCall {
     let mut segments: Vec<&str> = raw
         .split("::")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
+    let plain = |dst: String| ScopedCall { dst, relative_to: None };
     if segments.is_empty() {
-        return String::new();
+        return plain(String::new());
     }
 
     if segments.first() == Some(&"Self")
@@ -741,11 +833,91 @@ fn rewrite_scoped_call(raw: &str, current_impl_type: Option<&str>) -> String {
         segments[0] = ty;
     }
 
-    let len = segments.len();
-    if len >= 2 {
-        format!("{}::{}", segments[len - 2], segments[len - 1])
-    } else {
-        segments[0].to_string()
+    let explicit_self = segments.len() > 1 && segments[0] == "self";
+    let after_self = &segments[explicit_self as usize..];
+    let supers = after_self.iter().take_while(|s| **s == "super").count();
+    let path = &after_self[supers..];
+    let outer_levels = supers.saturating_sub(inline_depth);
+
+    match path {
+        [] => return plain(segments.join("::")),
+        [name] if outer_levels > 0 => {
+            return plain(format!("{}{name}", "super::".repeat(outer_levels)));
+        }
+        [name] if explicit_self || supers > 0 => return plain(format!("self::{name}")),
+        [name] => return plain(name.to_string()),
+        _ => {}
+    }
+
+    let module = path[path.len() - 2];
+    let short = format!("{module}::{}", path[path.len() - 1]);
+    if !module.starts_with(|c: char| c.is_ascii_lowercase()) || outer_levels > 0 {
+        return plain(short);
+    }
+    match path[0] {
+        "crate" => plain(short),
+        "std" if path.len() > 2 => plain(format!("std::{short}")),
+        first => ScopedCall { dst: short, relative_to: Some(first.to_string()) },
+    }
+}
+
+/// Collects the lowercase names a `use` argument binds from the standard library: `fs` for
+/// `std::fs`, `io` and `fs` for `std::{io::{self, Write}, fs}`, `sys` for `std::fs as sys`.
+fn collect_std_names(
+    text: &str,
+    parent: Option<&str>,
+    in_std: bool,
+    level: usize,
+    out: &mut HashSet<String>,
+) {
+    const MAX_NESTING: usize = 8;
+    let text = text.trim();
+    let is_std_root = |path: &str| {
+        let root = path.trim_start_matches("::").split("::").next().unwrap_or("").trim();
+        matches!(root, "std" | "core" | "alloc")
+    };
+
+    if let Some(open) = text.find('{') {
+        let head = text[..open].trim().trim_end_matches("::").trim_end();
+        let in_std = in_std || is_std_root(head);
+        // At the top level, only `std::...` and `{std::..., ...}` can bind standard names.
+        if level >= MAX_NESTING || !(in_std || head.is_empty()) {
+            return;
+        }
+        let parent = head.rsplit("::").next().map(str::trim).filter(|s| !s.is_empty()).or(parent);
+        let inner = text[open + 1..].trim_end().strip_suffix('}').unwrap_or(&text[open + 1..]);
+        let mut nesting = 0usize;
+        let mut start = 0usize;
+        for (i, b) in inner.bytes().enumerate() {
+            match b {
+                b'{' => nesting += 1,
+                b'}' => nesting = nesting.saturating_sub(1),
+                b',' if nesting == 0 => {
+                    collect_std_names(&inner[start..i], parent, in_std, level + 1, out);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        collect_std_names(&inner[start..], parent, in_std, level + 1, out);
+        return;
+    }
+
+    let (path, alias) = match text.split_once(" as ") {
+        Some((path, alias)) => (path, Some(alias.trim())),
+        None => (text, None),
+    };
+    if !in_std && !is_std_root(path) {
+        return;
+    }
+    let last = path.rsplit("::").next().unwrap_or(path).trim();
+    let name = match alias {
+        Some(alias) => alias,
+        None if last == "self" => parent.unwrap_or_default(),
+        None => last,
+    };
+    if name.starts_with(|c: char| c.is_ascii_lowercase()) {
+        out.insert(name.to_string());
     }
 }
 
@@ -1088,6 +1260,77 @@ impl<'a> Show for &'a mut Foo<i32> {
             .expect("should find inner");
         assert_eq!(inner.kind, SymbolKind::Function);
         assert_eq!(inner.qualified_name, "inner");
+    }
+
+    #[test]
+    fn scoped_calls_keep_std_and_in_file_paths() {
+        let dst = |raw: &str, depth: usize| rewrite_scoped_call(raw, Some("Foo"), depth).dst;
+        assert_eq!(dst("std::fs::read", 0), "std::fs::read");
+        assert_eq!(dst("::std::fs::read", 0), "std::fs::read");
+        assert_eq!(dst("std::collections::HashMap::new", 0), "HashMap::new");
+        assert_eq!(dst("crate::fs::read", 0), "fs::read");
+        assert_eq!(dst("crate::run", 1), "crate::run");
+        assert_eq!(dst("Self::make", 0), "Foo::make");
+        assert_eq!(dst("super::f", 0), "super::f");
+        assert_eq!(dst("super::f", 1), "self::f");
+        assert_eq!(dst("super::super::f", 1), "super::f");
+        assert_eq!(dst("super::super::f", 0), "super::super::f");
+        assert_eq!(dst("self::super::f", 1), "self::f");
+        assert_eq!(dst("super::Bar::new", 1), "Bar::new");
+        assert_eq!(dst("super::fs::read", 0), "fs::read");
+    }
+
+    #[test]
+    fn module_calls_follow_std_imports_and_inline_modules() {
+        let src = r#"
+use std::{env, io::{self, Write}, fs as disk};
+use crate::net;
+
+mod inner {
+    pub fn f() {}
+}
+
+fn run() {
+    env::args_os();
+    io::stdin();
+    disk::read("x");
+    net::dial();
+    inner::f();
+    crate::env::load();
+    assert!(std::fs::exists("x"));
+    assert!(crate::io::probe(env::home()));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        super::run();
+        super::inner::f();
+    }
+}
+"#;
+        let file = RustExtractor.extract(src).unwrap();
+        let calls: Vec<&str> = file
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| e.dst_name.as_str())
+            .collect();
+        let expected = [
+            "std::env::args_os",
+            "std::io::stdin",
+            "std::disk::read",
+            "net::dial",
+            "self::inner::f",
+            "env::load",
+            "std::fs::exists",
+            "io::probe",
+            "std::env::home",
+            "self::run",
+            "self::inner::f",
+        ];
+        assert_eq!(calls, expected);
     }
 
     #[test]

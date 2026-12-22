@@ -5,6 +5,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::db::Database;
+use crate::git::DiffScope;
 use crate::model::{HotspotSort, Language, SymbolKind};
 use crate::query;
 use crate::scanner;
@@ -164,6 +165,7 @@ fn is_known_tool(name: &str) -> bool {
             | "cairn_callers"
             | "cairn_callees"
             | "cairn_impact"
+            | "cairn_diff_impact"
             | "cairn_hotspots"
             | "cairn_explore"
     )
@@ -220,6 +222,36 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(60).clamp(1, 500) as usize;
             query::cmd_impact(db, target, depth, limit)
+        }
+        "cairn_diff_impact" => {
+            // A mistyped scope must not silently fall back to another diff.
+            let base = match args.get("base") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => anyhow::bail!("'base' must be a string"),
+            };
+            let staged = match args.get("staged") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => anyhow::bail!("'staged' must be a boolean"),
+            };
+            if base.is_some() && staged {
+                anyhow::bail!("cannot combine 'base' and 'staged'");
+            }
+            let scope = if staged {
+                DiffScope::Staged
+            } else if let Some(b) = base {
+                DiffScope::Base(b.to_string())
+            } else {
+                DiffScope::WorkingTree
+            };
+            let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60)
+                .clamp(1, 500) as usize;
+            query::cmd_diff_impact(db, repo_root, &scope, depth, limit)
         }
         "cairn_hotspots" => {
             let lang = match args.get("lang").and_then(|v| v.as_str()) {
@@ -360,6 +392,19 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "cairn_diff_impact",
+            "description": "Map changed lines from git diff to modified symbols and compute their aggregated transitive blast radius.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base": { "type": "string", "description": "Optional base git ref to diff against (cannot be combined with staged)." },
+                    "staged": { "type": "boolean", "description": "If true, diff only staged changes (cannot be combined with base)." },
+                    "depth": { "type": "integer", "description": "BFS depth 1..=4 (default 3)." },
+                    "limit": { "type": "integer", "description": "Max callers/items to emit (default 60, max 500)." }
+                }
+            }
+        },
+        {
             "name": "cairn_hotspots",
             "description": "Rank callable symbols by coupling and size (fan-in, fan-out, line count) plus largest files.",
             "inputSchema": {
@@ -451,7 +496,48 @@ mod tests {
         )
         .unwrap();
         let list_val: Value = serde_json::from_str(&list_resp).unwrap();
-        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 10);
+        assert!(
+            list_val["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "cairn_diff_impact")
+        );
+
+        let bad_diff_combo = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"cairn_diff_impact","arguments":{"base":"HEAD","staged":true}}}"#,
+            root,
+            &mut db,
+            false,
+        )
+        .unwrap();
+        let bad_diff_combo_val: Value = serde_json::from_str(&bad_diff_combo).unwrap();
+        assert_eq!(bad_diff_combo_val["result"]["isError"], true);
+
+        for (args, expected) in [
+            (r#"{"staged":"true"}"#, "'staged' must be a boolean"),
+            (r#"{"base":5}"#, "'base' must be a string"),
+        ] {
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{"name":"cairn_diff_impact","arguments":{args}}}}}"#
+            );
+            let resp = handle_json_rpc_line(&req, root, &mut db, false).unwrap();
+            let val: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(val["result"]["isError"], true, "{args}");
+            let text = val["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(expected), "{text}");
+        }
+
+        let bad_diff_ref = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"cairn_diff_impact","arguments":{"base":"--output=/tmp/pwn"}}}"#,
+            root,
+            &mut db,
+            false,
+        )
+        .unwrap();
+        let bad_diff_ref_val: Value = serde_json::from_str(&bad_diff_ref).unwrap();
+        assert_eq!(bad_diff_ref_val["result"]["isError"], true);
 
         let call_resp = handle_json_rpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cairn_find","arguments":{"query":"alpha"}}}"#,

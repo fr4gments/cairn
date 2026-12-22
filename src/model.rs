@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
 
+pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "rs", "wgsl", "py", "pyi", "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h++", "h", "ipp",
+    "tpp", "inl", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
@@ -315,4 +320,19 @@ pub struct FileHotspotRecord {
     pub line_count: u32,
     pub symbol_count: usize,
     pub edge_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_extensions_match_from_extension() {
+        for ext in SUPPORTED_EXTENSIONS {
+            assert!(
+                Language::from_extension(ext).is_some(),
+                "SUPPORTED_EXTENSIONS entry '{ext}' not recognized by Language::from_extension"
+            );
+        }
+    }
 }

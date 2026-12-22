@@ -1,11 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail};
 
 use crate::db::Database;
-use crate::model::{HotspotSort, Language, SymbolKind, SymbolRecord};
+use crate::extract::extract_file_for_path;
+use crate::git::DiffScope;
+use crate::model::{ExtractedSymbol, HotspotSort, Language, SymbolKind, SymbolRecord};
 
 pub fn resolve_target(db: &Database, target: &str) -> Result<SymbolRecord> {
     let target = target.trim();
@@ -730,14 +732,16 @@ pub fn cmd_impact(db: &Database, target: &str, depth: usize, limit: usize) -> Re
     let mut affected_file_ids: BTreeSet<i64> = BTreeSet::new();
     affected_file_ids.insert(root.file_id);
     let mut total_callers = 0usize;
+    let mut callers_truncated = false;
 
     while let Some((curr, d)) = queue.pop_front() {
-        if d >= max_depth || total_callers >= limit {
+        if d >= max_depth {
             continue;
         }
         let edges = db.incoming_edges_for_symbol(&curr)?;
         for e in edges {
             if total_callers >= limit {
+                callers_truncated = true;
                 break;
             }
             let src_label = sanitize_inline(e.src_qualified_name.as_deref().unwrap_or("<file>"));
@@ -763,6 +767,9 @@ pub fn cmd_impact(db: &Database, target: &str, depth: usize, limit: usize) -> Re
                     queue.push_back((src_sym, d + 1));
                 }
             }
+        }
+        if callers_truncated {
+            break;
         }
     }
 
@@ -798,21 +805,745 @@ pub fn cmd_impact(db: &Database, target: &str, depth: usize, limit: usize) -> Re
             let _ = writeln!(out, "    {item}");
         }
     }
+    if callers_truncated {
+        let _ = writeln!(
+            out,
+            "  ... (truncated at limit={limit}; re-run with higher --limit)"
+        );
+    }
 
     if !including_lines.is_empty() {
-        out.push_str("  Included by (Rust -> WGSL):\n");
+        out.push_str("  Included by:\n");
         for line in including_lines {
             let _ = writeln!(out, "    {line}");
         }
     }
 
-    let _ = writeln!(
-        out,
-        "Blast radius: {total_callers} callers across {} files",
-        affected_files.len()
-    );
+    if callers_truncated {
+        let _ = writeln!(
+            out,
+            "Blast radius: {total_callers}+ callers across {}+ files (truncated at limit={limit})",
+            affected_files.len()
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Blast radius: {total_callers} callers across {} files",
+            affected_files.len()
+        );
+    }
 
     Ok(out.trim_end().to_string())
+}
+
+const MAX_GIT_SHOW_FILES: usize = 200;
+
+struct RemovedSymbol {
+    file_path: String,
+    language: Language,
+    kind: SymbolKind,
+    name: String,
+    qualified_name: String,
+    start_line: u32,
+    end_line: u32,
+}
+
+/// Finds the indexed counterpart of symbols extracted from another revision of the same file.
+/// Several symbols can share a qualified name (`impl From<A>` / `impl From<B>`, C++ overloads),
+/// so the signature is tried first, then the position among the symbols of that name.
+struct SymbolMatcher<'a> {
+    by_signature: HashMap<(&'a str, SymbolKind, &'a str), Vec<&'a SymbolRecord>>,
+    by_kind: HashMap<(&'a str, SymbolKind), Vec<&'a SymbolRecord>>,
+    by_name: HashMap<&'a str, &'a SymbolRecord>,
+}
+
+impl<'a> SymbolMatcher<'a> {
+    fn new(indexed: &'a [SymbolRecord]) -> Self {
+        let mut m = Self {
+            by_signature: HashMap::new(),
+            by_kind: HashMap::new(),
+            by_name: HashMap::new(),
+        };
+        for rec in indexed {
+            let qname = rec.qualified_name.as_str();
+            m.by_signature
+                .entry((qname, rec.kind, rec.signature.as_str()))
+                .or_default()
+                .push(rec);
+            m.by_kind.entry((qname, rec.kind)).or_default().push(rec);
+            m.by_name.entry(qname).or_insert(rec);
+        }
+        m
+    }
+
+    /// Returns the counterparts of the `extracted` symbols whose `touched` flag is set.
+    fn find_touched(&self, extracted: &[ExtractedSymbol], touched: &[bool]) -> Vec<&'a SymbolRecord> {
+        let mut nth_signature: HashMap<(&str, SymbolKind, &str), usize> = HashMap::new();
+        let mut nth_kind: HashMap<(&str, SymbolKind), usize> = HashMap::new();
+        let mut found = Vec::new();
+        for (sym, &is_touched) in extracted.iter().zip(touched) {
+            let qname = sym.qualified_name.as_str();
+            let sig_key = (qname, sym.kind, sym.signature.as_str());
+            let kind_key = (qname, sym.kind);
+            let sig_rank = next_rank(&mut nth_signature, sig_key);
+            let kind_rank = next_rank(&mut nth_kind, kind_key);
+            if !is_touched {
+                continue;
+            }
+            let rec = self
+                .by_signature
+                .get(&sig_key)
+                .and_then(|recs| recs.get(sig_rank))
+                .or_else(|| {
+                    let recs = self.by_kind.get(&kind_key)?;
+                    recs.get(kind_rank).or_else(|| recs.last())
+                })
+                .or_else(|| self.by_name.get(qname));
+            found.extend(rec.copied());
+        }
+        found
+    }
+}
+
+/// Returns how many times `key` was seen before, and counts this occurrence.
+fn next_rank<K: std::hash::Hash + Eq>(seen: &mut HashMap<K, usize>, key: K) -> usize {
+    let count = seen.entry(key).or_insert(0);
+    *count += 1;
+    *count - 1
+}
+
+trait HasSpan {
+    fn start_line(&self) -> u32;
+    fn end_line(&self) -> u32;
+}
+
+impl HasSpan for SymbolRecord {
+    fn start_line(&self) -> u32 {
+        self.start_line
+    }
+    fn end_line(&self) -> u32 {
+        self.end_line
+    }
+}
+
+impl HasSpan for ExtractedSymbol {
+    fn start_line(&self) -> u32 {
+        self.start_line
+    }
+    fn end_line(&self) -> u32 {
+        self.end_line
+    }
+}
+
+pub fn cmd_diff_impact(
+    db: &Database,
+    repo_root: &Path,
+    scope: &DiffScope,
+    depth: usize,
+    limit: usize,
+) -> Result<String> {
+    let max_depth = depth.clamp(1, 4);
+    let limit = limit.clamp(1, 500);
+    let diff_res = crate::git::collect_git_diff(repo_root, scope)?;
+    if diff_res.files.is_empty() && !diff_res.untracked_truncated {
+        return Ok(format!(
+            "Diff impact ({}): no changes.",
+            sanitize_inline(&diff_res.label)
+        ));
+    }
+
+    let all_files = db.get_all_files()?;
+    let mut changed_symbols: Vec<SymbolRecord> = Vec::new();
+    let mut seen_changed_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut changed_file_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut changed_file_paths: BTreeSet<String> = BTreeSet::new();
+    let mut removed_symbols: Vec<RemovedSymbol> = Vec::new();
+    let mut seen_removed_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut deleted_source_files: Vec<String> = Vec::new();
+    // Changed files whose symbols are unknown: nothing below can be said about them.
+    let mut unindexed_files: BTreeSet<String> = BTreeSet::new();
+    let mut git_show_count = 0usize;
+    let mut rev_inspection_capped = false;
+
+    for df in &diff_res.files {
+        let lang = Path::new(&df.path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(Language::from_extension);
+
+        let mut new_qnames: HashSet<String> = HashSet::new();
+        let mut have_new_qnames = false;
+
+        if df.deleted {
+            if lang.is_some() {
+                deleted_source_files.push(df.path.clone());
+            }
+            have_new_qnames = true;
+        } else if let Some(fmeta) = all_files.get(&df.path) {
+            changed_file_ids.insert(fmeta.id);
+            changed_file_paths.insert(df.path.clone());
+            let file_syms = db.symbols_in_file(fmeta.id)?;
+
+            if fmeta.size_bytes > 0 && fmeta.line_count == 0 {
+                // Oversized, non-UTF-8 or unparseable: the scanner stored an empty entry.
+                unindexed_files.insert(df.path.clone());
+            } else if df.untracked {
+                have_new_qnames = true;
+                for sym in file_syms {
+                    new_qnames.insert(sym.qualified_name.clone());
+                    if seen_changed_ids.insert(sym.id) {
+                        changed_symbols.push(sym);
+                    }
+                }
+            } else if let Some(ref new_rev) = diff_res.new_rev
+                && let Some(l) = lang
+            {
+                let parsed_new = if git_show_count < MAX_GIT_SHOW_FILES {
+                    git_show_count += 1;
+                    let parsed = crate::git::read_git_file_at_rev(
+                        repo_root,
+                        &diff_res.ctx,
+                        new_rev,
+                        &df.path,
+                    )?
+                    .and_then(|src| extract_file_for_path(l, Path::new(&df.path), &src).ok());
+                    if parsed.is_none() {
+                        unindexed_files.insert(df.path.clone());
+                    }
+                    parsed
+                } else {
+                    rev_inspection_capped = true;
+                    None
+                };
+
+                if let Some(new_ex) = parsed_new {
+                    have_new_qnames = true;
+                    for s in &new_ex.symbols {
+                        new_qnames.insert(s.qualified_name.clone());
+                    }
+                    let touched = touched_symbol_flags(&new_ex.symbols, &df.new_hunks);
+                    let matcher = SymbolMatcher::new(&file_syms);
+                    for rec in matcher.find_touched(&new_ex.symbols, &touched) {
+                        if seen_changed_ids.insert(rec.id) {
+                            changed_symbols.push(rec.clone());
+                        }
+                    }
+                } else {
+                    // Best effort: the indexed line numbers may differ from that revision.
+                    for sym in select_touched_symbols(&file_syms, &df.new_hunks) {
+                        if seen_changed_ids.insert(sym.id) {
+                            changed_symbols.push(sym);
+                        }
+                    }
+                }
+            } else {
+                have_new_qnames = true;
+                for s in &file_syms {
+                    new_qnames.insert(s.qualified_name.clone());
+                }
+                for sym in select_touched_symbols(&file_syms, &df.new_hunks) {
+                    if seen_changed_ids.insert(sym.id) {
+                        changed_symbols.push(sym);
+                    }
+                }
+            }
+        } else {
+            unindexed_files.insert(df.path.clone());
+        }
+
+        if let Some(ref old_rev) = diff_res.old_rev
+            && let Some(l) = lang
+            && (df.deleted || !df.old_hunks.is_empty())
+            && have_new_qnames
+        {
+            if git_show_count >= MAX_GIT_SHOW_FILES {
+                rev_inspection_capped = true;
+                continue;
+            }
+            git_show_count += 1;
+            let Some(old_src) = crate::git::read_git_file_at_rev(
+                repo_root,
+                &diff_res.ctx,
+                old_rev,
+                &df.path,
+            )?
+            else {
+                continue;
+            };
+            let Ok(old_ex) = extract_file_for_path(l, Path::new(&df.path), &old_src) else {
+                continue;
+            };
+            let old_touched: Vec<&ExtractedSymbol> = if df.deleted {
+                old_ex.symbols.iter().collect()
+            } else {
+                select_touched_symbols_generic(&old_ex.symbols, &df.old_hunks)
+            };
+            for sym in old_touched {
+                if matches!(sym.kind, SymbolKind::Impl | SymbolKind::Module) {
+                    continue;
+                }
+                if !new_qnames.contains(&sym.qualified_name)
+                    && seen_removed_keys.insert((df.path.clone(), sym.qualified_name.clone()))
+                {
+                    removed_symbols.push(RemovedSymbol {
+                        file_path: df.path.clone(),
+                        language: l,
+                        kind: sym.kind,
+                        name: sym.name.clone(),
+                        qualified_name: sym.qualified_name.clone(),
+                        start_line: sym.start_line,
+                        end_line: sym.end_line,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut visited: BTreeSet<i64> = seen_changed_ids.clone();
+    let mut queue: VecDeque<(SymbolRecord, usize)> = VecDeque::new();
+    for sym in &changed_symbols {
+        queue.push_back((sym.clone(), 0));
+    }
+
+    let mut affected_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut affected_file_ids: BTreeSet<i64> = changed_file_ids.clone();
+    let mut seen_caller_entries: BTreeSet<(String, u32, String, String)> = BTreeSet::new();
+    let mut total_callers = 0usize;
+    let mut callers_truncated = false;
+
+    // Seed callers of removed/renamed symbols first so broken call sites are prioritized.
+    for rem in &removed_symbols {
+        let target_label = format!("{} [removed]", sanitize_inline(&rem.qualified_name));
+        let edges = db.incoming_edges_for_removed_symbol(
+            &rem.name,
+            &rem.qualified_name,
+            &rem.file_path,
+            rem.language.as_str(),
+            false,
+        )?;
+        for e in edges {
+            let src_label = sanitize_inline(e.src_qualified_name.as_deref().unwrap_or("<file>"));
+            if !seen_caller_entries.insert((
+                e.src_file_path.clone(),
+                e.line,
+                src_label.clone(),
+                target_label.clone(),
+            )) {
+                continue;
+            }
+            if total_callers >= limit {
+                callers_truncated = true;
+                break;
+            }
+            let entry = format!(
+                "L{} {} -> {} (d=1, {})",
+                e.line,
+                src_label,
+                target_label,
+                e.confidence.as_str()
+            );
+            affected_files
+                .entry(sanitize_inline(&e.src_file_path))
+                .or_default()
+                .push(entry);
+            total_callers += 1;
+
+            if let Some(src_id) = e.src_symbol_id
+                && visited.insert(src_id)
+                && let Some(src_sym) = db.get_symbol_by_id(src_id)?
+            {
+                affected_file_ids.insert(src_sym.file_id);
+                if max_depth > 1 {
+                    queue.push_back((src_sym, 1));
+                }
+            }
+        }
+        if callers_truncated {
+            break;
+        }
+    }
+
+    while let Some((curr, d)) = queue.pop_front() {
+        if d >= max_depth {
+            continue;
+        }
+        let target_label = sanitize_inline(&curr.qualified_name);
+        for e in db.incoming_edges_for_symbol(&curr)? {
+            if e.src_symbol_id == Some(curr.id) {
+                continue;
+            }
+            if e.src_symbol_id
+                .is_some_and(|id| seen_changed_ids.contains(&id))
+            {
+                continue;
+            }
+            let src_label = sanitize_inline(e.src_qualified_name.as_deref().unwrap_or("<file>"));
+            if !seen_caller_entries.insert((
+                e.src_file_path.clone(),
+                e.line,
+                src_label.clone(),
+                target_label.clone(),
+            )) {
+                continue;
+            }
+            if total_callers >= limit {
+                callers_truncated = true;
+                break;
+            }
+            let entry = format!(
+                "L{} {} -> {} (d={}, {})",
+                e.line,
+                src_label,
+                target_label,
+                d + 1,
+                e.confidence.as_str()
+            );
+            affected_files
+                .entry(sanitize_inline(&e.src_file_path))
+                .or_default()
+                .push(entry);
+            total_callers += 1;
+
+            if let Some(src_id) = e.src_symbol_id
+                && visited.insert(src_id)
+                && let Some(src_sym) = db.get_symbol_by_id(src_id)?
+            {
+                affected_file_ids.insert(src_sym.file_id);
+                if d + 1 < max_depth {
+                    queue.push_back((src_sym, d + 1));
+                }
+            }
+        }
+        if callers_truncated {
+            break;
+        }
+    }
+
+    // Last, since they are only possible callers: a call to a removed symbol gets linked by name
+    // to a homonym in another file, if there is one.
+    for rem in &removed_symbols {
+        if callers_truncated {
+            break;
+        }
+        let target_label = format!("{} [removed]", sanitize_inline(&rem.qualified_name));
+        for e in db.incoming_edges_for_removed_symbol(
+            &rem.name,
+            &rem.qualified_name,
+            &rem.file_path,
+            rem.language.as_str(),
+            true,
+        )? {
+            // Already listed as a caller of a changed symbol (typically a moved function).
+            if e.dst_symbol_id.is_some_and(|id| seen_changed_ids.contains(&id)) {
+                continue;
+            }
+            let src_label = sanitize_inline(e.src_qualified_name.as_deref().unwrap_or("<file>"));
+            if !seen_caller_entries.insert((
+                e.src_file_path.clone(),
+                e.line,
+                src_label.clone(),
+                target_label.clone(),
+            )) {
+                continue;
+            }
+            if total_callers >= limit {
+                callers_truncated = true;
+                break;
+            }
+            affected_files
+                .entry(sanitize_inline(&e.src_file_path))
+                .or_default()
+                .push(format!(
+                    "L{} {src_label} -> {target_label} (d=1, possible: now linked to {} in {})",
+                    e.line,
+                    sanitize_inline(e.dst_qualified_name.as_deref().unwrap_or(&e.dst_name)),
+                    sanitize_inline(e.dst_file_path.as_deref().unwrap_or("?")),
+                ));
+            total_callers += 1;
+        }
+    }
+
+    let mut including_lines: Vec<String> = Vec::new();
+    let mut seen_includes: BTreeSet<(String, u32, String)> = BTreeSet::new();
+    let mut includes_truncated = 0usize;
+    for fid in &affected_file_ids {
+        for e in db.incoming_includes_for_file(*fid)? {
+            let dst = sanitize_inline(e.dst_file_path.as_deref().unwrap_or(&e.dst_name));
+            if seen_includes.insert((e.src_file_path.clone(), e.line, dst.clone())) {
+                if including_lines.len() >= limit {
+                    includes_truncated += 1;
+                } else {
+                    including_lines.push(format!(
+                        "{}:L{} -> {dst}",
+                        sanitize_inline(&e.src_file_path),
+                        e.line
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Diff impact ({}, depth={max_depth}):",
+        sanitize_inline(&diff_res.label)
+    );
+    let _ = writeln!(
+        out,
+        "Changed symbols ({} across {} files):",
+        changed_symbols.len(),
+        changed_file_paths.len()
+    );
+    if changed_symbols.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for sym in changed_symbols.iter().take(limit) {
+            let _ = writeln!(
+                out,
+                "  #{} | {:<6} | {}:L{}-L{} | {}",
+                sym.id,
+                sym.kind.as_str(),
+                sanitize_inline(&sym.file_path),
+                sym.start_line,
+                sym.end_line,
+                sanitize_inline(&sym.qualified_name)
+            );
+        }
+        if changed_symbols.len() > limit {
+            let _ = writeln!(out, "  ... (+{} more)", changed_symbols.len() - limit);
+        }
+    }
+
+    if !removed_symbols.is_empty() {
+        let _ = writeln!(out, "Removed/renamed symbols ({}):", removed_symbols.len());
+        for sym in removed_symbols.iter().take(limit) {
+            let _ = writeln!(
+                out,
+                "  {:<6} | {}:L{}-L{} | {}",
+                sym.kind.as_str(),
+                sanitize_inline(&sym.file_path),
+                sym.start_line,
+                sym.end_line,
+                sanitize_inline(&sym.qualified_name)
+            );
+        }
+        if removed_symbols.len() > limit {
+            let _ = writeln!(out, "  ... (+{} more)", removed_symbols.len() - limit);
+        }
+    }
+
+    if !deleted_source_files.is_empty() {
+        deleted_source_files.sort();
+        deleted_source_files.dedup();
+        out.push_str("Deleted files (not in index):\n");
+        for path in deleted_source_files.iter().take(limit) {
+            let _ = writeln!(out, "  {}", sanitize_inline(path));
+        }
+        if deleted_source_files.len() > limit {
+            let _ = writeln!(out, "  ... (+{} more)", deleted_source_files.len() - limit);
+        }
+    }
+
+    if !unindexed_files.is_empty() {
+        let _ = writeln!(
+            out,
+            "Changed files not analyzed ({}; ignored, skipped, too large or unreadable):",
+            unindexed_files.len()
+        );
+        for path in unindexed_files.iter().take(limit) {
+            let _ = writeln!(out, "  {}", sanitize_inline(path));
+        }
+        if unindexed_files.len() > limit {
+            let _ = writeln!(out, "  ... (+{} more)", unindexed_files.len() - limit);
+        }
+    }
+
+    if diff_res.untracked_truncated {
+        out.push_str(
+            "Note: too many untracked files, some are not listed; add generated directories to .gitignore\n",
+        );
+    }
+
+    if rev_inspection_capped {
+        let _ = writeln!(
+            out,
+            "Note: historical revision inspection capped at {MAX_GIT_SHOW_FILES} files"
+        );
+    }
+
+    out.push_str("Affected callers:\n");
+    if affected_files.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for (file, items) in &affected_files {
+            let _ = writeln!(out, "  {file}:");
+            for item in items {
+                let _ = writeln!(out, "    {item}");
+            }
+        }
+        if callers_truncated {
+            let _ = writeln!(
+                out,
+                "  ... (truncated at limit={limit}; re-run with higher --limit)"
+            );
+        }
+    }
+
+    if !including_lines.is_empty() {
+        out.push_str("Included by:\n");
+        for line in &including_lines {
+            let _ = writeln!(out, "  {line}");
+        }
+        if includes_truncated > 0 {
+            let _ = writeln!(out, "  ... (+{includes_truncated} more)");
+        }
+    }
+
+    if callers_truncated {
+        let _ = writeln!(
+            out,
+            "Blast radius: {} changed, {} removed, {total_callers}+ callers across {}+ files (truncated at limit={limit})",
+            changed_symbols.len(),
+            removed_symbols.len(),
+            affected_files.len()
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Blast radius: {} changed, {} removed, {total_callers} callers across {} files",
+            changed_symbols.len(),
+            removed_symbols.len(),
+            affected_files.len()
+        );
+    }
+
+    Ok(out.trim_end().to_string())
+}
+
+fn select_touched_symbols(file_symbols: &[SymbolRecord], hunks: &[(u32, u32)]) -> Vec<SymbolRecord> {
+    select_touched_symbols_generic(file_symbols, hunks)
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+fn select_touched_symbols_generic<'a, T: HasSpan>(
+    syms: &'a [T],
+    hunks: &[(u32, u32)],
+) -> Vec<&'a T> {
+    syms.iter()
+        .zip(touched_symbol_flags(syms, hunks))
+        .filter_map(|(sym, touched)| touched.then_some(sym))
+        .collect()
+}
+
+/// O((N + H) log N) innermost overlapping symbol selection, one flag per symbol.
+/// Builds the containment tree in a single stack pass, then checks each symbol's
+/// overlapping hunks with binary search and a linear sweep over its direct children.
+fn touched_symbol_flags<T: HasSpan>(syms: &[T], hunks: &[(u32, u32)]) -> Vec<bool> {
+    let mut selected = vec![false; syms.len()];
+    if syms.is_empty() || hunks.is_empty() {
+        return selected;
+    }
+
+    let mut merged: Vec<(u32, u32)> = hunks.to_vec();
+    merged.sort_unstable();
+    let mut disjoint: Vec<(u32, u32)> = Vec::with_capacity(merged.len());
+    for (s, e) in merged {
+        if s > e {
+            continue;
+        }
+        if let Some(last) = disjoint.last_mut()
+            && s <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(e);
+        } else {
+            disjoint.push((s, e));
+        }
+    }
+    if disjoint.is_empty() {
+        return selected;
+    }
+
+    let mut order: Vec<usize> = (0..syms.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        syms[a]
+            .start_line()
+            .cmp(&syms[b].start_line())
+            .then_with(|| syms[b].end_line().cmp(&syms[a].end_line()))
+            .then_with(|| a.cmp(&b))
+    });
+
+    // Build direct-children adjacency lists in one O(N) stack pass.
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); syms.len()];
+    let mut ancestors: Vec<usize> = Vec::new();
+    for &i in &order {
+        let s_start = syms[i].start_line();
+        let s_end = syms[i].end_line();
+        let s_span = s_end.saturating_sub(s_start);
+        while let Some(&top) = ancestors.last() {
+            if syms[top].end_line() < s_start || syms[top].end_line() < s_end {
+                ancestors.pop();
+            } else {
+                break;
+            }
+        }
+        if let Some(&p) = ancestors.last()
+            && s_span < syms[p].end_line().saturating_sub(syms[p].start_line())
+        {
+            children[p].push(i);
+        }
+        ancestors.push(i);
+    }
+
+    for &i in &order {
+        let s_start = syms[i].start_line();
+        let s_end = syms[i].end_line();
+        let mut h_idx = disjoint.partition_point(|&(_, he)| he < s_start);
+        if h_idx >= disjoint.len() || disjoint[h_idx].0 > s_end {
+            continue;
+        }
+        if children[i].is_empty() {
+            selected[i] = true;
+            continue;
+        }
+
+        // Check whether any line in any overlapping hunk clamped to [s_start, s_end]
+        // is uncovered by direct children of `i`.
+        let kids = &children[i];
+        let mut k_idx = 0usize;
+        let mut uncovered = false;
+        while h_idx < disjoint.len() && disjoint[h_idx].0 <= s_end {
+            let sub_start = disjoint[h_idx].0.max(s_start);
+            let sub_end = disjoint[h_idx].1.min(s_end);
+            while k_idx < kids.len() && syms[kids[k_idx]].end_line() < sub_start {
+                k_idx += 1;
+            }
+            let mut covered_until = sub_start;
+            let mut j = k_idx;
+            while j < kids.len() && syms[kids[j]].start_line() <= covered_until {
+                let next = syms[kids[j]].end_line().saturating_add(1);
+                if next > covered_until {
+                    covered_until = next;
+                }
+                if covered_until > sub_end {
+                    break;
+                }
+                j += 1;
+            }
+            if covered_until <= sub_end {
+                uncovered = true;
+                break;
+            }
+            h_idx += 1;
+        }
+        if uncovered {
+            selected[i] = true;
+        }
+    }
+
+    selected
 }
 
 pub fn cmd_hotspots(
@@ -1976,5 +2707,329 @@ mod tests {
         assert!(out.contains("let ok = 42;"), "normal source must appear: {out}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_touched_symbols_picks_innermost_and_keeps_header_edits() {
+        let make = |id: i64, kind: SymbolKind, name: &str, start: u32, end: u32| SymbolRecord {
+            id,
+            file_id: 1,
+            file_path: "src/app.ts".to_string(),
+            language: "typescript".to_string(),
+            parent_id: None,
+            kind,
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            signature: String::new(),
+            doc: String::new(),
+            start_line: start,
+            end_line: end,
+            is_declaration: false,
+        };
+        let syms = vec![
+            make(1, SymbolKind::Class, "Service", 1, 20),
+            make(2, SymbolKind::Method, "Service::alpha", 3, 8),
+            make(3, SymbolKind::Method, "Service::beta", 10, 18),
+        ];
+
+        // Inside `alpha` -> only `Service::alpha`.
+        let inside = select_touched_symbols(&syms, &[(5, 6)]);
+        assert_eq!(inside.iter().map(|s| s.id).collect::<Vec<_>>(), vec![2]);
+
+        // Class header line -> only `Service`.
+        let header = select_touched_symbols(&syms, &[(1, 2)]);
+        assert_eq!(header.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1]);
+
+        // Spans header and `alpha` -> both `Service` and `Service::alpha`.
+        let both = select_touched_symbols(&syms, &[(1, 5)]);
+        assert_eq!(both.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn cmd_diff_impact_end_to_end_on_real_git_repo() {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("cairn-diff-impact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub/src")).unwrap();
+
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run(&["init"]);
+        std::fs::write(
+            dir.join("sub/src/service.ts"),
+            "export class Service {\n  alpha(x: number) {\n    return x + 1;\n  }\n  beta(x: number) {\n    return x * 2;\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sub/src/caller.ts"),
+            "import { Service } from './service';\nexport function useAlpha(s: Service) {\n  return s.alpha(1);\n}\nexport function useBeta(s: Service) {\n  return s.beta(2);\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sub/src/entry.ts"),
+            "import { useAlpha } from './caller';\nexport function main(s: any) {\n  return useAlpha(s);\n}\n",
+        )
+        .unwrap();
+        run(&["add", "."]);
+        run(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "initial",
+        ]);
+
+        // Modify `Service::alpha` in working tree (unstaged) and `Service::beta` (staged).
+        std::fs::write(
+            dir.join("sub/src/service.ts"),
+            "export class Service {\n  alpha(x: number) {\n    return x + 1;\n  }\n  beta(x: number) {\n    return x * 3;\n  }\n}\n",
+        )
+        .unwrap();
+        run(&["add", "sub/src/service.ts"]);
+        std::fs::write(
+            dir.join("sub/src/service.ts"),
+            "export class Service {\n  alpha(x: number) {\n    return x + 99;\n  }\n  beta(x: number) {\n    return x * 3;\n  }\n}\n",
+        )
+        .unwrap();
+
+        let sub_repo = dir.join("sub");
+        let mut db = Database::open_in_memory().unwrap();
+        crate::scanner::scan_repo(&sub_repo, &mut db, false).unwrap();
+
+        let staged_out = cmd_diff_impact(&db, &sub_repo, &DiffScope::Staged, 2, 40).unwrap();
+        assert!(staged_out.contains("Service::beta"), "{staged_out}");
+        assert!(!staged_out.contains("Service::alpha"), "{staged_out}");
+        assert!(staged_out.contains("useBeta"), "{staged_out}");
+        assert!(!staged_out.contains("useAlpha"), "{staged_out}");
+
+        let wt_out = cmd_diff_impact(&db, &sub_repo, &DiffScope::WorkingTree, 2, 40).unwrap();
+        assert!(wt_out.contains("Service::alpha"), "{wt_out}");
+        assert!(wt_out.contains("Service::beta"), "{wt_out}");
+        assert!(wt_out.contains("useAlpha"), "{wt_out}");
+        assert!(wt_out.contains("main"), "{wt_out}");
+
+        let base_out =
+            cmd_diff_impact(&db, &sub_repo, &DiffScope::Base("HEAD".to_string()), 2, 40).unwrap();
+        assert!(base_out.contains("Service::alpha"), "{base_out}");
+        assert!(base_out.contains("Service::beta"), "{base_out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_touched_symbols_handles_50k_symbols_linearly() {
+        let mut syms = Vec::with_capacity(50_000);
+        for i in 0..50_000u32 {
+            let line = i + 1;
+            syms.push(ExtractedSymbol {
+                parent_index: None,
+                kind: SymbolKind::Function,
+                name: format!("f{i}"),
+                qualified_name: format!("f{i}"),
+                signature: String::new(),
+                doc: String::new(),
+                start_line: line,
+                end_line: line,
+                is_declaration: false,
+            });
+        }
+        let start = std::time::Instant::now();
+        let touched = select_touched_symbols_generic(&syms, &[(1, u32::MAX)]);
+        let elapsed = start.elapsed();
+        assert_eq!(touched.len(), 50_000);
+        assert!(elapsed.as_secs() < 2, "selection too slow: {elapsed:?}");
+    }
+
+    #[test]
+    fn cmd_diff_impact_detects_deleted_renamed_untracked_staged_drift_and_limit_truncation() {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("cairn-diff-hard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run(&["init"]);
+        std::fs::write(
+            dir.join("src/api.rs"),
+            "pub fn removed_fn() -> u32 {\n    1\n}\npub fn kept_fn() -> u32 {\n    2\n}\npub fn staged_fn() -> u32 {\n    3\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/consumer.rs"),
+            "pub fn c1() { crate::removed_fn(); }\npub fn c2() { staged_fn(); }\npub fn c3() { staged_fn(); }\n",
+        )
+        .unwrap();
+        run(&["add", "."]);
+        run(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "init",
+        ]);
+
+        // Stage: delete `removed_fn`, modify `staged_fn`.
+        std::fs::write(
+            dir.join("src/api.rs"),
+            "pub fn kept_fn() -> u32 {\n    2\n}\npub fn staged_fn() -> u32 {\n    30\n}\n",
+        )
+        .unwrap();
+        run(&["add", "src/api.rs"]);
+
+        // Unstaged: shift lines by +20 lines above `staged_fn` AND add an untracked file.
+        let mut shifted = "// pad\n".repeat(20);
+        shifted.push_str(
+            "pub fn kept_fn() -> u32 {\n    2\n}\npub fn staged_fn() -> u32 {\n    30\n}\n",
+        );
+        std::fs::write(dir.join("src/api.rs"), shifted).unwrap();
+        std::fs::write(dir.join("src/brand_new.rs"), "pub fn newly_added() {}\n").unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        crate::scanner::scan_repo(&dir, &mut db, false).unwrap();
+
+        // `--staged` must still identify `removed_fn` (and its broken caller `c1`) and `staged_fn`,
+        // NOT get shifted onto `kept_fn` by the 20 unstaged padding lines!
+        let staged = cmd_diff_impact(&db, &dir, &DiffScope::Staged, 2, 40).unwrap();
+        assert!(staged.contains("Removed/renamed symbols"), "{staged}");
+        assert!(staged.contains("removed_fn"), "{staged}");
+        assert!(staged.contains("c1"), "expected broken caller c1: {staged}");
+        assert!(staged.contains("staged_fn"), "{staged}");
+        assert!(!staged.contains("newly_added"), "{staged}");
+
+        // `WorkingTree` must include untracked `src/brand_new.rs` (`newly_added`).
+        let wt = cmd_diff_impact(&db, &dir, &DiffScope::WorkingTree, 2, 40).unwrap();
+        assert!(wt.contains("newly_added"), "expected untracked file symbol: {wt}");
+
+        // `--limit 1` must explicitly report truncation.
+        let limited = cmd_diff_impact(&db, &dir, &DiffScope::WorkingTree, 2, 1).unwrap();
+        assert!(
+            limited.contains("truncated at limit=1"),
+            "expected explicit truncation notice: {limited}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_diff_impact_reports_overloads_homonyms_and_unanalyzed_files() {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("cairn-diff-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let run = |args: &[&str]| {
+            let st = Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).unwrap();
+        let conv = |body: &str| {
+            format!(
+                "pub struct E;\nimpl From<u8> for E {{\n    fn from(_: u8) -> E {{\n        E\n    }}\n}}\n\
+                 impl From<u16> for E {{\n    fn from(_: u16) -> E {{\n        {body}\n    }}\n}}\n"
+            )
+        };
+
+        run(&["init", "-q"]);
+        write("src/conv.rs", &conv("E"));
+        write("src/a.py", "def helper():\n    return 1\n\ndef other():\n    return 0\n");
+        write("src/c.py", "def helper():\n    return 3\n");
+        write("src/b.py", "from a import helper\ndef user():\n    return helper()\n");
+        write("src/ignored.py", "def ignored():\n    return 1\n");
+        write("src/big.py", "def big():\n    return 1\n");
+        run(&["add", "."]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init"]);
+
+        // Second `E::from` edited, `helper` removed from a.py while c.py keeps a homonym,
+        // a tracked file hidden by .gitignore, and one that outgrew the size limit.
+        write("src/conv.rs", &conv("{ E }"));
+        write("src/a.py", "def other():\n    return 0\n");
+        write("src/ignored.py", "def ignored():\n    return 2\n");
+        write(".gitignore", "src/ignored.py\n");
+        write("src/big.py", &"# padding\n".repeat(250_000));
+        run(&["add", "src/conv.rs"]);
+
+        let mut db = Database::open_in_memory().unwrap();
+        crate::scanner::scan_repo(&dir, &mut db, false).unwrap();
+
+        let staged = cmd_diff_impact(&db, &dir, &DiffScope::Staged, 1, 40).unwrap();
+        assert!(staged.contains("src/conv.rs:L8-L10 | E::from"), "{staged}");
+        assert!(!staged.contains("src/conv.rs:L3-L5"), "{staged}");
+
+        let wt = cmd_diff_impact(&db, &dir, &DiffScope::WorkingTree, 1, 40).unwrap();
+        assert!(
+            wt.contains("L3 user -> helper [removed] (d=1, possible: now linked to helper in src/c.py)"),
+            "{wt}"
+        );
+        assert!(wt.contains("Changed files not analyzed (2;"), "{wt}");
+        assert!(wt.contains("  src/big.py\n") && wt.contains("  src/ignored.py\n"), "{wt}");
+        // An unreadable new version says nothing about which functions are gone.
+        assert!(!wt.contains("| big"), "{wt}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symbol_matcher_prefers_signature_then_position() {
+        let indexed = |id: i64, signature: &str| SymbolRecord {
+            id,
+            file_id: 1,
+            file_path: "src/e.rs".to_string(),
+            language: "rust".to_string(),
+            parent_id: None,
+            kind: SymbolKind::Method,
+            name: "from".to_string(),
+            qualified_name: "E::from".to_string(),
+            signature: signature.to_string(),
+            doc: String::new(),
+            start_line: id as u32 * 10,
+            end_line: id as u32 * 10 + 2,
+            is_declaration: false,
+        };
+        let extracted = |signature: &str| ExtractedSymbol {
+            parent_index: None,
+            kind: SymbolKind::Method,
+            name: "from".to_string(),
+            qualified_name: "E::from".to_string(),
+            signature: signature.to_string(),
+            doc: String::new(),
+            start_line: 1,
+            end_line: 2,
+            is_declaration: false,
+        };
+        // An overload was added first since that revision, which shifts every position.
+        let current = [indexed(1, "from(u32)"), indexed(2, "from(u8)"), indexed(3, "from(u16)")];
+        let matcher = SymbolMatcher::new(&current);
+        let ids = |revision: &[ExtractedSymbol], touched: &[bool]| {
+            matcher.find_touched(revision, touched).iter().map(|r| r.id).collect::<Vec<_>>()
+        };
+        let revision = [extracted("from(u8)"), extracted("from(u16)")];
+        assert_eq!(ids(&revision, &[false, true]), vec![3]);
+        assert_eq!(ids(&revision, &[true, false]), vec![2]);
+        // Changed signature: fall back to the position.
+        let renamed = [extracted("from(u32)"), extracted("from(x: u8)")];
+        assert_eq!(ids(&renamed, &[false, true]), vec![2]);
     }
 }

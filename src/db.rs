@@ -10,8 +10,54 @@ use crate::model::{
     HotspotSort, Language, SymbolKind, SymbolRecord,
 };
 
-const SCHEMA_VERSION: &str = "6";
-const SCHEMA_VERSION_NUM: u32 = 6;
+const SCHEMA_VERSION: &str = "7";
+const SCHEMA_VERSION_NUM: u32 = 7;
+
+/// Incoming edges of a symbol. The unary `+` keeps SQLite off the low-selectivity `kind` and
+/// `dst_symbol_id IS NULL` indexes: without it, each lookup reads most of the edges table
+/// instead of using `idx_edges_dst_name`.
+const INCOMING_EDGES_SQL: &str = "SELECT e.id, sf.path, e.src_symbol_id, ss.qualified_name,
+        e.dst_symbol_id, df.path, ds.qualified_name,
+        e.dst_name, e.kind, e.line, e.confidence
+ FROM edges e
+ JOIN files sf ON sf.id = e.src_file_id
+ LEFT JOIN symbols ss ON ss.id = e.src_symbol_id
+ LEFT JOIN files df ON df.id = e.dst_file_id
+ LEFT JOIN symbols ds ON ds.id = e.dst_symbol_id
+ WHERE e.dst_symbol_id = ?1
+    OR (e.dst_name IN (?2, ?4)
+        AND (sf.language = ?3
+             OR (sf.language IN ('javascript', 'typescript')
+                 AND ?3 IN ('javascript', 'typescript')))
+        AND +e.kind IN ('calls', 'reads_uniform')
+        AND (+e.dst_symbol_id IS NULL OR e.confidence = 'ambiguous'))
+ ORDER BY sf.path ASC, e.line ASC";
+
+/// Edges that called a symbol which no longer exists: unresolved or ambiguous ones, plus
+/// (`?8 = 1`) those now linked by name to a homonym in another file.
+const REMOVED_SYMBOL_EDGES_SQL: &str = "SELECT e.id, sf.path, e.src_symbol_id, ss.qualified_name,
+        e.dst_symbol_id, dsf.path, ds.qualified_name,
+        e.dst_name, e.kind, e.line, e.confidence
+ FROM edges e
+ JOIN files sf ON sf.id = e.src_file_id
+ LEFT JOIN symbols ss ON ss.id = e.src_symbol_id
+ LEFT JOIN symbols ds ON ds.id = e.dst_symbol_id
+ LEFT JOIN files dsf ON dsf.id = ds.file_id
+ WHERE +e.kind IN ('calls', 'reads_uniform')
+   AND (sf.language = ?3
+        OR (sf.language IN ('javascript', 'typescript')
+            AND ?3 IN ('javascript', 'typescript')))
+   AND ((?8 = 0
+         AND e.dst_name IN (?1, ?2, ?4, ?5, ?6, ?7, 'super::' || ?6)
+         AND (+e.dst_symbol_id IS NULL OR e.confidence = 'ambiguous'))
+        OR (?8 = 1
+            AND e.dst_name IN (?1, ?2, ?4)
+            AND e.confidence = 'exact'
+            AND +e.dst_symbol_id IS NOT NULL))
+ ORDER BY sf.path ASC, e.line ASC";
+
+/// Deepest `super::super::...` chain resolved to a module file.
+const MAX_SUPER_LEVELS: usize = 4;
 
 /// A parsed file ready to be applied inside a single atomic scan transaction.
 #[derive(Debug, Clone)]
@@ -218,9 +264,11 @@ impl Database {
                 );
             }
         }
-        if has_files && current_version.as_deref() == Some("5") {
-            // v5 -> v6 only marks the index as JS/TS-aware so older v5 processes
-            // refuse to drop newly indexed JS/TS files; no re-extraction needed.
+        if has_files && matches!(current_version.as_deref(), Some("5") | Some("6")) {
+            // v5/v6 -> v7: link Rust `module::fn` calls now, and force Rust files to re-extract
+            // on the next refresh so `std::` and inline-module calls get their precise paths.
+            tx.execute("UPDATE files SET mtime_ns = -1 WHERE language = 'rust'", [])?;
+            resolve_edges_in_tx(&tx)?;
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -404,7 +452,7 @@ impl Database {
         if use_incremental {
             let mut exists_stmt = tx.prepare("SELECT 1 FROM files WHERE path = ?1")?;
             let mut sym_stmt = tx.prepare(
-                "SELECT s.name, s.qualified_name
+                "SELECT s.name, s.qualified_name, f.language
                  FROM symbols s
                  JOIN files f ON f.id = s.file_id
                  WHERE f.path = ?1",
@@ -412,10 +460,17 @@ impl Database {
 
             for old_path in removed {
                 let rows = sym_stmt.query_map(params![old_path], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
                 })?;
                 for row in rows {
-                    let (name, qname) = row?;
+                    let (name, qname, lang) = row?;
+                    if lang == "rust" && !qname.contains("::") {
+                        insert_rust_module_dirty_aliases(&mut dirty_symbol_names, old_path, &name);
+                    }
                     dirty_symbol_names.insert(name);
                     insert_qname_and_suffixes(&mut dirty_symbol_names, &qname);
                 }
@@ -430,15 +485,33 @@ impl Database {
                     had_path_changes = true;
                 } else {
                     let rows = sym_stmt.query_map(params![u.path], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
                     })?;
                     for row in rows {
-                        let (name, qname) = row?;
+                        let (name, qname, lang) = row?;
+                        if lang == "rust" && !qname.contains("::") {
+                            insert_rust_module_dirty_aliases(
+                                &mut dirty_symbol_names,
+                                &u.path,
+                                &name,
+                            );
+                        }
                         dirty_symbol_names.insert(name);
                         insert_qname_and_suffixes(&mut dirty_symbol_names, &qname);
                     }
                 }
                 for sym in &u.extracted.symbols {
+                    if u.lang == Language::Rust && !sym.qualified_name.contains("::") {
+                        insert_rust_module_dirty_aliases(
+                            &mut dirty_symbol_names,
+                            &u.path,
+                            &sym.name,
+                        );
+                    }
                     dirty_symbol_names.insert(sym.name.clone());
                     insert_qname_and_suffixes(&mut dirty_symbol_names, &sym.qualified_name);
                 }
@@ -837,26 +910,57 @@ impl Database {
     }
 
     pub fn incoming_edges_for_symbol(&self, sym: &SymbolRecord) -> Result<Vec<EdgeRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT e.id, sf.path, e.src_symbol_id, ss.qualified_name,
-                    e.dst_symbol_id, df.path, ds.qualified_name,
-                    e.dst_name, e.kind, e.line, e.confidence
-             FROM edges e
-             JOIN files sf ON sf.id = e.src_file_id
-             LEFT JOIN symbols ss ON ss.id = e.src_symbol_id
-             LEFT JOIN files df ON df.id = e.dst_file_id
-             LEFT JOIN symbols ds ON ds.id = e.dst_symbol_id
-             WHERE e.dst_symbol_id = ?1
-                OR (e.dst_name = ?2
-                    AND (sf.language = ?3
-                         OR (sf.language IN ('javascript', 'typescript')
-                             AND ?3 IN ('javascript', 'typescript')))
-                    AND e.kind IN ('calls', 'reads_uniform')
-                    AND (e.dst_symbol_id IS NULL OR e.confidence = 'ambiguous'))
-             ORDER BY sf.path ASC, e.line ASC",
-        )?;
+        let mod_alias = if sym.language == "rust" && !sym.qualified_name.contains("::") {
+            rust_module_name_for_path(&sym.file_path)
+                .map(|m| format!("{m}::{}", sym.name))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut stmt = self.conn.prepare(INCOMING_EDGES_SQL)?;
         let rows = stmt.query_map(
-            params![sym.id, sym.name, sym.language],
+            params![sym.id, sym.name, sym.language, mod_alias],
+            map_edge_row,
+        )?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Calls that used to reach a symbol which is gone from the index. With `homonyms`, returns
+    /// instead the calls that are now linked to a same-named symbol of another file: only the
+    /// name matched, so they may have targeted the removed symbol.
+    pub fn incoming_edges_for_removed_symbol(
+        &self,
+        name: &str,
+        qualified_name: &str,
+        file_path: &str,
+        language: &str,
+        homonyms: bool,
+    ) -> Result<Vec<EdgeRecord>> {
+        let mut mod_alias = String::new();
+        let mut crate_alias = String::new();
+        let mut super_alias = String::new();
+        let mut self_alias = String::new();
+        if language == "rust" && !qualified_name.contains("::") {
+            if let Some(m) = rust_module_name_for_path(file_path) {
+                mod_alias = format!("{m}::{name}");
+            }
+            crate_alias = format!("crate::{name}");
+            super_alias = format!("super::{name}");
+            self_alias = format!("self::{name}");
+        }
+        let mut stmt = self.conn.prepare(REMOVED_SYMBOL_EDGES_SQL)?;
+        let rows = stmt.query_map(
+            params![
+                name,
+                qualified_name,
+                language,
+                mod_alias,
+                crate_alias,
+                super_alias,
+                self_alias,
+                homonyms as i64
+            ],
             map_edge_row,
         )?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -1848,6 +1952,84 @@ fn resolve_js_ts_include(
     None
 }
 
+fn insert_rust_module_dirty_aliases(set: &mut HashSet<String>, path: &str, name: &str) {
+    if let Some(mod_name) = rust_module_name_for_path(path) {
+        set.insert(format!("{mod_name}::{name}"));
+    }
+    set.insert(format!("self::{name}"));
+    set.insert(format!("crate::{name}"));
+    let mut qualified = name.to_string();
+    for _ in 0..MAX_SUPER_LEVELS {
+        qualified.insert_str(0, "super::");
+        set.insert(qualified.clone());
+    }
+}
+
+fn rust_module_name_for_path(path: &str) -> Option<&str> {
+    let no_ext = path.strip_suffix(".rs")?;
+    let file_stem = no_ext.rsplit('/').next().unwrap_or(no_ext);
+    if file_stem == "lib" || file_stem == "main" {
+        return Some("crate");
+    }
+    if file_stem == "mod" {
+        let dir = no_ext.strip_suffix("/mod")?;
+        let parent_seg = dir.rsplit('/').next().unwrap_or(dir);
+        if parent_seg.is_empty() {
+            None
+        } else {
+            Some(parent_seg)
+        }
+    } else if file_stem.is_empty() {
+        None
+    } else {
+        Some(file_stem)
+    }
+}
+
+fn rust_file_matches_module(
+    cand_path: &str,
+    cand_file_id: i64,
+    mod_seg: &str,
+    super_levels: usize,
+    src_path: &str,
+    src_file_id: i64,
+) -> bool {
+    match mod_seg {
+        "self" => cand_file_id == src_file_id,
+        "crate" => {
+            cand_path == "lib.rs"
+                || cand_path.ends_with("/lib.rs")
+                || cand_path == "main.rs"
+                || cand_path.ends_with("/main.rs")
+        }
+        "super" => {
+            let mut src_dir = if let Some(dir) = src_path.strip_suffix("/mod.rs") {
+                parent_dir(dir)
+            } else {
+                parent_dir(src_path)
+            };
+            for _ in 1..super_levels {
+                if src_dir.is_empty() {
+                    return false;
+                }
+                src_dir = parent_dir(src_dir);
+            }
+            if src_dir.is_empty() {
+                return cand_path == "lib.rs" || cand_path == "main.rs";
+            }
+            let mod_rs = format!("{src_dir}/mod.rs");
+            let file_rs = format!("{src_dir}.rs");
+            let lib_rs = format!("{src_dir}/lib.rs");
+            let main_rs = format!("{src_dir}/main.rs");
+            cand_path == mod_rs
+                || cand_path == file_rs
+                || cand_path == lib_rs
+                || cand_path == main_rs
+        }
+        other => rust_module_name_for_path(cand_path) == Some(other),
+    }
+}
+
 fn prefer_definitions<'a, T: HasSymInfo>(cands: &[&'a T]) -> Vec<&'a T> {
     let defs: Vec<&'a T> = cands.iter().copied().filter(|c| !c.is_declaration()).collect();
     if defs.is_empty() {
@@ -1881,6 +2063,56 @@ where
         qual_cands.extend(cands.iter().filter(|c| {
             languages_compatible(src_lang, c.language()) && c.qualified_name().ends_with(&suffix)
         }));
+    }
+    // 1b. Rust module-qualified calls (`query::cmd_diff_impact`, `extract::extract_file`,
+    //     `self::foo`, `super::bar`, `crate::baz`). Only lowercase module qualifiers match so
+    //     `Type::method` calls never falsely match another struct's method. The extractor keeps
+    //     `std::` on standard library paths and spells calls that stay in the file `self::...`
+    //     (`self::inner::f` for an inline `mod inner`).
+    if qual_cands.is_empty()
+        && src_lang == "rust"
+        && let Some((qual, tail)) = dst_name.rsplit_once("::")
+    {
+        let first_seg = qual.split("::").next().unwrap_or(qual);
+        let mod_seg = if first_seg == "self" {
+            "self"
+        } else {
+            qual.rsplit("::").next().unwrap_or(qual)
+        };
+        let super_levels = qual.split("::").take_while(|s| *s == "super").count();
+        if first_seg != "std"
+            && super_levels <= MAX_SUPER_LEVELS
+            && mod_seg.starts_with(|c: char| c.is_ascii_lowercase())
+            && let Some(cands) = by_name.get(tail)
+        {
+            let matched: Vec<&T> = cands
+                .iter()
+                .filter(|c| {
+                    c.language() == "rust"
+                        && !c.qualified_name().contains("::")
+                        && rust_file_matches_module(
+                            c.file_path(),
+                            c.file_id(),
+                            mod_seg,
+                            super_levels,
+                            src_path,
+                            src_file_id,
+                        )
+                })
+                .collect();
+            if !matched.is_empty() {
+                let effective = prefer_definitions(&matched);
+                if effective.len() == 1 {
+                    return (Some(effective[0].id()), None, Confidence::Exact);
+                }
+                let src_top = top_dir(src_path);
+                let preferred = effective
+                    .iter()
+                    .find(|c| top_dir(c.file_path()) == src_top)
+                    .unwrap_or(&effective[0]);
+                return (Some(preferred.id()), None, Confidence::Ambiguous);
+            }
+        }
     }
     if !qual_cands.is_empty() {
         let effective = prefer_definitions(&qual_cands);
@@ -3021,7 +3253,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "6");
+        assert_eq!(ver, "7");
 
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
@@ -3066,13 +3298,13 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "6");
+        assert_eq!(ver, "7");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn migrating_v5_to_v6_is_in_place_without_forcing_rust_reindex() {
+    fn migrating_v5_reindexes_only_rust_files() {
         let dir = std::env::temp_dir().join(format!("cairn-mig-v5-v6-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3104,9 +3336,9 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "6");
+        assert_eq!(ver, "7");
         let files = db.get_all_files().unwrap();
-        assert_eq!(files["src/lib.rs"].mtime_ns, 123);
+        assert_eq!(files["src/lib.rs"].mtime_ns, -1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3142,7 +3374,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "6");
+        assert_eq!(ver, "7");
     }
 
     #[test]
@@ -3484,5 +3716,246 @@ mod tests {
             u_edges["../"],
             (Some("index.js".to_string()), "exact".to_string())
         );
+    }
+
+    #[test]
+    fn resolves_rust_module_qualified_calls_full_and_incremental() {
+        let mut db = Database::open_in_memory().unwrap();
+
+        let query_rs = PendingFileUpdate {
+            path: "src/query.rs".to_string(),
+            lang: Language::Rust,
+            mtime_ns: 1,
+            size_bytes: 50,
+            line_count: 5,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(
+                    SymbolKind::Function,
+                    "cmd_diff_impact",
+                    "cmd_diff_impact",
+                    1,
+                    5,
+                )],
+                edges: vec![],
+            },
+        };
+        let extract_mod = PendingFileUpdate {
+            path: "src/extract/mod.rs".to_string(),
+            lang: Language::Rust,
+            mtime_ns: 1,
+            size_bytes: 50,
+            line_count: 5,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(
+                    SymbolKind::Function,
+                    "extract_file",
+                    "extract_file",
+                    1,
+                    5,
+                )],
+                edges: vec![],
+            },
+        };
+        let other_rs = PendingFileUpdate {
+            path: "src/other.rs".to_string(),
+            lang: Language::Rust,
+            mtime_ns: 1,
+            size_bytes: 50,
+            line_count: 5,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Method, "missing", "Bar::missing", 1, 5)],
+                edges: vec![],
+            },
+        };
+        let main_rs = PendingFileUpdate {
+            path: "src/main.rs".to_string(),
+            lang: Language::Rust,
+            mtime_ns: 1,
+            size_bytes: 80,
+            line_count: 10,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "main", "main", 1, 10)],
+                edges: vec![
+                    ExtractedEdge {
+                        src_symbol_index: Some(0),
+                        dst_name: "query::cmd_diff_impact".to_string(),
+                        kind: EdgeKind::Calls,
+                        line: 3,
+                    },
+                    ExtractedEdge {
+                        src_symbol_index: Some(0),
+                        dst_name: "extract::extract_file".to_string(),
+                        kind: EdgeKind::Calls,
+                        line: 4,
+                    },
+                    ExtractedEdge {
+                        src_symbol_index: Some(0),
+                        dst_name: "Foo::missing".to_string(),
+                        kind: EdgeKind::Calls,
+                        line: 5,
+                    },
+                ],
+            },
+        };
+
+        // Full resolution on initial batch.
+        db.apply_scan_batch(&[query_rs, extract_mod, other_rs, main_rs], &[], "/repo", 1)
+            .unwrap();
+
+        let main_sym = db.find_symbols_by_name("main", None).unwrap().remove(0);
+        let q_sym = db
+            .find_symbols_by_name("cmd_diff_impact", None)
+            .unwrap()
+            .remove(0);
+        let ex_sym = db
+            .find_symbols_by_name("extract_file", None)
+            .unwrap()
+            .remove(0);
+
+        let check = |db: &Database| {
+            let calls = db.outgoing_edges_for_symbol(main_sym.id).unwrap();
+            let q_edge = calls
+                .iter()
+                .find(|e| e.dst_name == "query::cmd_diff_impact")
+                .unwrap();
+            assert_eq!(q_edge.confidence, Confidence::Exact);
+            assert_eq!(q_edge.dst_symbol_id, Some(q_sym.id));
+
+            let ex_edge = calls
+                .iter()
+                .find(|e| e.dst_name == "extract::extract_file")
+                .unwrap();
+            assert_eq!(ex_edge.confidence, Confidence::Exact);
+            assert_eq!(ex_edge.dst_symbol_id, Some(ex_sym.id));
+
+            let foo_edge = calls
+                .iter()
+                .find(|e| e.dst_name == "Foo::missing")
+                .unwrap();
+            assert_eq!(foo_edge.confidence, Confidence::Unresolved);
+            assert_eq!(foo_edge.dst_symbol_id, None);
+        };
+        check(&db);
+
+        // Add more files so updating 1 file triggers incremental resolution (<25%).
+        let mut fillers = Vec::new();
+        for i in 0..6 {
+            fillers.push(PendingFileUpdate {
+                path: format!("src/f{i}.rs"),
+                lang: Language::Rust,
+                mtime_ns: 1,
+                size_bytes: 10,
+                line_count: 1,
+                extracted: ExtractedFile {
+                    symbols: vec![],
+                    edges: vec![],
+                },
+            });
+        }
+        db.apply_scan_batch(&fillers, &[], "/repo", 2).unwrap();
+
+        // Incremental update of `src/query.rs` must re-link `query::cmd_diff_impact`.
+        let query_rs_v2 = PendingFileUpdate {
+            path: "src/query.rs".to_string(),
+            lang: Language::Rust,
+            mtime_ns: 2,
+            size_bytes: 60,
+            line_count: 6,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(
+                    SymbolKind::Function,
+                    "cmd_diff_impact",
+                    "cmd_diff_impact",
+                    1,
+                    6,
+                )],
+                edges: vec![],
+            },
+        };
+        db.apply_scan_batch(&[query_rs_v2], &[], "/repo", 3).unwrap();
+        let new_q_sym = db
+            .find_symbols_by_name("cmd_diff_impact", None)
+            .unwrap()
+            .remove(0);
+        let calls = db.outgoing_edges_for_symbol(main_sym.id).unwrap();
+        let q_edge = calls
+            .iter()
+            .find(|e| e.dst_name == "query::cmd_diff_impact")
+            .unwrap();
+        assert_eq!(q_edge.confidence, Confidence::Exact);
+        assert_eq!(q_edge.dst_symbol_id, Some(new_q_sym.id));
+    }
+
+    #[test]
+    fn incoming_edge_lookups_use_the_name_index() {
+        let db = Database::open_in_memory().unwrap();
+        for (sql, params) in [(INCOMING_EDGES_SQL, 4), (REMOVED_SYMBOL_EDGES_SQL, 8)] {
+            let mut stmt = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let args = vec!["x"; params];
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(args), |r| r.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let plan = plan.join("\n");
+            assert!(plan.contains("idx_edges_dst_name"), "{plan}");
+            assert!(!plan.contains("idx_edges_kind") && !plan.contains("SCAN e"), "{plan}");
+        }
+    }
+
+    #[test]
+    fn rust_std_and_inline_module_calls_resolve_to_the_right_file() {
+        let dir = std::env::temp_dir().join(format!("cairn-rust-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/deep")).unwrap();
+        for (path, source) in [
+            ("src/lib.rs", "pub fn helper() {}\npub fn root() {}\n"),
+            ("src/fs.rs", "pub fn read() {}\n"),
+            ("src/error.rs", "pub fn build() {}\n"),
+            (
+                "src/work.rs",
+                "use std::fs;\npub fn helper() {}\nmod error { pub fn build() {} }\n\
+                 pub fn go() {\n    fs::read();\n    std::fs::read();\n    crate::fs::read();\n    \
+                 error::build();\n    super::root();\n}\n\
+                 mod tests {\n    fn t() { super::helper(); super::super::root(); }\n}\n",
+            ),
+            ("src/deep/inner.rs", "pub fn e() { super::super::root(); }\n"),
+        ] {
+            std::fs::write(dir.join(path), source).unwrap();
+        }
+        let mut db = Database::open_in_memory().unwrap();
+        crate::scanner::scan_repo(&dir, &mut db, false).unwrap();
+
+        let mut stmt = db
+            .conn
+            .prepare(
+                "SELECT e.line, e.dst_name, f.path, e.confidence FROM edges e
+                 JOIN files sf ON sf.id = e.src_file_id
+                 LEFT JOIN symbols s ON s.id = e.dst_symbol_id
+                 LEFT JOIN files f ON f.id = s.file_id
+                 WHERE e.kind = 'calls' ORDER BY sf.path DESC, e.id",
+            )
+            .unwrap();
+        let rows: Vec<(u32, String, Option<String>, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let got: Vec<(u32, &str, Option<&str>, &str)> =
+            rows.iter().map(|(l, n, p, c)| (*l, n.as_str(), p.as_deref(), c.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (5, "std::fs::read", None, "unresolved"),
+                (6, "std::fs::read", None, "unresolved"),
+                (7, "fs::read", Some("src/fs.rs"), "exact"),
+                (8, "self::error::build", Some("src/work.rs"), "exact"),
+                (9, "super::root", Some("src/lib.rs"), "exact"),
+                (12, "self::helper", Some("src/work.rs"), "exact"),
+                (12, "super::root", Some("src/lib.rs"), "exact"),
+                (1, "super::super::root", Some("src/lib.rs"), "exact"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

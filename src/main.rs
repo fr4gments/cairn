@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
 use cairn::db::{Database, default_db_path};
+use cairn::git::DiffScope;
 use cairn::mcp;
 use cairn::model::{HotspotSort, Language, SymbolKind};
 use cairn::query;
@@ -77,9 +78,20 @@ enum Command {
         #[arg(long, default_value_t = 40)]
         limit: usize,
     },
-    /// Show transitive blast radius of changing a symbol
+    /// Show transitive blast radius of changing a symbol or git diff
     Impact {
-        target: String,
+        /// Symbol target (#id, qualified name, name, or file:name); omit when using --diff
+        #[arg(required_unless_present = "diff", conflicts_with = "diff")]
+        target: Option<String>,
+        /// Compute aggregated blast radius of modified symbols from git diff
+        #[arg(long)]
+        diff: bool,
+        /// Base git ref to compare against (requires --diff)
+        #[arg(long, requires = "diff")]
+        base: Option<String>,
+        /// Diff only staged changes (requires --diff)
+        #[arg(long, requires = "diff", conflicts_with = "base")]
+        staged: bool,
         #[arg(long, default_value_t = 3)]
         depth: usize,
         #[arg(long, default_value_t = 60)]
@@ -190,11 +202,31 @@ fn main() -> Result<()> {
         }
         Command::Impact {
             target,
+            diff,
+            base,
+            staged,
             depth,
             limit,
         } => {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
-            println!("{}", query::cmd_impact(&db, &target, depth, limit)?);
+            if diff {
+                let scope = if staged {
+                    DiffScope::Staged
+                } else if let Some(b) = base {
+                    DiffScope::Base(b)
+                } else {
+                    DiffScope::WorkingTree
+                };
+                println!(
+                    "{}",
+                    query::cmd_diff_impact(&db, &repo_root, &scope, depth, limit)?
+                );
+            } else {
+                println!(
+                    "{}",
+                    query::cmd_impact(&db, target.as_deref().unwrap(), depth, limit)?
+                );
+            }
         }
         Command::Hotspots { lang, by, limit } => {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
