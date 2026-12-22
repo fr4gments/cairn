@@ -12,7 +12,7 @@ Instead of burning thousands of tokens reading entire 1,000+ line source files j
 ## Status (v0.6)
 
 Supported languages:
-- **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting), `use` imports, and `include_*!` links.
+- **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting and `module::fn()`, `crate::`, `super::`, `self::` paths), `use` imports, and `include_*!` links.
 - **WGSL** (`.wgsl`) — shader stages (`@vertex`, `@fragment`, `@compute`), functions, structs, `@group/@binding` uniforms/textures, consts, aliases, user function calls (with intrinsic filtering), and uniform/binding reads.
 - **Python** (`.py`, `.pyi`) — classes, functions (including `async def` and decorators), methods (with `self.`/`cls.` rewriting to `Class::method`), uppercase constants, docstrings, calls (with builtin filtering), and `import` statements.
 - **C++** (`.cpp`, `.cc`, `.cxx`, `.c++`, `.hpp`, `.hh`, `.hxx`, `.h++`, `.h`, `.ipp`, `.tpp`, `.inl`) — namespaces, classes, structs, unions, enums, templates, functions, methods (including out-of-line `Class::method` and header declarations), type aliases (`using` / `typedef`), `#define` constants/macros, calls (with `this->` rewriting and stdlib noise filtering), and `#include "..."` cross-file links.
@@ -25,6 +25,7 @@ Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
 Known limitations:
 - **Inherited methods**: `this.` / `self.` / `this->` calls (JS/TS, Python, C++) are qualified to the enclosing class (`Sub::method`) without walking inheritance hierarchies, so `callers Base::method` will not include calls made on a subclass instance via `this.method()`.
 - TypeScript `export import x = require(...)` re-export syntax does not emit an include/import edge.
+- **Rust re-exports**: a function called through a `pub use` path (`crate::dial()` for `net::tcp::dial`) stays unresolved; a plain `dial()` call is linked.
 
 ## Benchmarks
 
@@ -103,6 +104,32 @@ cairn --repo /path/to/repo explore peint.wgsl:painted_incidence --max-lines 80
 ```
 
 All query commands automatically refresh changed files before running (pass `--no-refresh` to skip).
+
+## Reviewing a Diff
+
+`cairn impact --diff` maps changed lines to symbols, then lists their callers:
+
+```text
+Changed symbols (2 across 2 files):
+  #4 | fn     | src/store.py:L1-L2 | load
+  #1 | fn     | src/new.py:L1-L2 | fresh
+Removed/renamed symbols (2):
+  fn     | src/store.py:L4-L5 | save
+  fn     | src/store.py:L7-L8 | parse
+Changed files not analyzed (1; ignored, skipped, too large or unreadable):
+  gen/api.py
+Affected callers:
+  src/app.py:
+    L5 main -> save [removed] (d=1, unresolved)
+    L4 main -> load (d=1, exact)
+    L6 main -> parse [removed] (d=1, possible: now linked to parse in src/other.py)
+```
+
+- `[removed]` — still calls a function that was deleted or renamed.
+- `possible: now linked to …` — may be broken too: the removed function has a namesake in another file, and only the name matches.
+- `Changed files not analyzed` — `cairn` knows nothing about these changes; **review them by hand**.
+
+Untracked files are included by default, but not with `--staged` or `--base`. Filters, hooks, and external diff commands configured in the repository are never executed (`cairn` refuses to run if more than 256 git filters are configured).
 
 ## Automatic Index Updates
 
