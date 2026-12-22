@@ -222,9 +222,11 @@ impl Database {
             if current_version.as_deref() == Some("2") {
                 tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);")?;
             }
-            tx.execute_batch(
-                "ALTER TABLE symbols ADD COLUMN is_declaration INTEGER NOT NULL DEFAULT 0;",
-            )?;
+            if !table_has_column(&tx, "symbols", "is_declaration")? {
+                tx.execute_batch(
+                    "ALTER TABLE symbols ADD COLUMN is_declaration INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
             // Force Rust and C++ files to re-extract on the next refresh so trait signatures
             // and header prototypes receive accurate `is_declaration = 1` flags.
             tx.execute(
@@ -367,6 +369,7 @@ impl Database {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_schema_not_newer(&tx)?;
 
         let existing_file_count: i64 =
             tx.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
@@ -471,11 +474,6 @@ impl Database {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![repo_root_str],
         )?;
-        tx.execute(
-            "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION],
-        )?;
 
         tx.commit()?;
         Ok(())
@@ -493,6 +491,7 @@ impl Database {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_schema_not_newer(&tx)?;
         replace_file_in_tx(&tx, path, lang, mtime_ns, size_bytes, line_count, extracted)?;
         tx.commit()?;
         Ok(())
@@ -502,6 +501,7 @@ impl Database {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_schema_not_newer(&tx)?;
         remove_file_in_tx(&tx, path)?;
         tx.commit()?;
         Ok(())
@@ -511,6 +511,7 @@ impl Database {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_schema_not_newer(&tx)?;
         resolve_edges_in_tx(&tx)?;
         tx.commit()?;
         Ok(())
@@ -1014,6 +1015,30 @@ fn current_schema_version(conn: &Connection) -> Result<Option<String>> {
 
 fn schema_is_current(conn: &Connection) -> Result<bool> {
     Ok(current_schema_version(conn)?.as_deref() == Some(SCHEMA_VERSION))
+}
+
+fn ensure_schema_not_newer(conn: &Connection) -> Result<()> {
+    // Guard against a long-lived older process (e.g. an MCP server started before
+    // a binary upgrade) writing into a DB that was migrated to a newer schema by
+    // another cairn invocation.
+    if let Some(v_str) = current_schema_version(conn)?
+        && let Ok(v_num) = v_str.parse::<u32>()
+        && v_num > SCHEMA_VERSION_NUM
+    {
+        bail!(
+            "index database was upgraded to schema version {v_num} (this cairn supports up to v{SCHEMA_VERSION_NUM}); restart this process"
+        );
+    }
+    Ok(())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
 }
 
 fn ensure_safe_directory(dir: &Path) -> Result<()> {
@@ -2872,5 +2897,65 @@ mod tests {
         assert_eq!(has_col, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrating_v4_to_v5_is_idempotent_when_is_declaration_already_exists() {
+        let dir = std::env::temp_dir().join(format!("cairn-mig-v4-idemp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("v4_with_col.db");
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            // Simulate an older long-lived v4 process downgrading meta.schema_version
+            // after v5 had already added `is_declaration`.
+            db.conn
+                .execute(
+                    "UPDATE meta SET value = '4' WHERE key = 'schema_version'",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        let ver: String = db
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, "5");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_scan_batch_refuses_to_downgrade_newer_schema() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.conn
+            .execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+
+        let err = db.apply_scan_batch(&[], &[], "/repo", 1).unwrap_err();
+        assert!(
+            err.to_string().contains("upgraded to schema version 99"),
+            "unexpected error: {err}"
+        );
+
+        let ver: String = db
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, "99");
     }
 }
