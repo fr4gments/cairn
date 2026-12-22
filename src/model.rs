@@ -7,6 +7,8 @@ pub enum Language {
     Wgsl,
     Python,
     Cpp,
+    JavaScript,
+    TypeScript,
 }
 
 impl Language {
@@ -16,6 +18,8 @@ impl Language {
             Language::Wgsl => "wgsl",
             Language::Python => "python",
             Language::Cpp => "cpp",
+            Language::JavaScript => "javascript",
+            Language::TypeScript => "typescript",
         }
     }
 
@@ -26,6 +30,8 @@ impl Language {
             "py" | "pyi" => Some(Language::Python),
             "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "h" | "ipp" | "tpp"
             | "inl" => Some(Language::Cpp),
+            "js" | "mjs" | "cjs" | "jsx" => Some(Language::JavaScript),
+            "ts" | "mts" | "cts" | "tsx" => Some(Language::TypeScript),
             _ => None,
         }
     }
@@ -36,6 +42,8 @@ impl Language {
             "wgsl" | "shader" => Some(Language::Wgsl),
             "py" | "python" | "pyi" => Some(Language::Python),
             "cpp" | "c++" | "cxx" | "cc" | "hpp" | "hh" | "hxx" | "h" => Some(Language::Cpp),
+            "js" | "javascript" | "mjs" | "cjs" | "jsx" => Some(Language::JavaScript),
+            "ts" | "typescript" | "mts" | "cts" | "tsx" => Some(Language::TypeScript),
             _ => None,
         }
     }
@@ -49,6 +57,7 @@ pub enum SymbolKind {
     ShaderStage,
     Struct,
     Class,
+    Interface,
     Enum,
     Trait,
     Impl,
@@ -68,6 +77,7 @@ impl SymbolKind {
             SymbolKind::ShaderStage => "shader",
             SymbolKind::Struct => "struct",
             SymbolKind::Class => "class",
+            SymbolKind::Interface => "interface",
             SymbolKind::Enum => "enum",
             SymbolKind::Trait => "trait",
             SymbolKind::Impl => "impl",
@@ -87,6 +97,7 @@ impl SymbolKind {
             "shader" | "shader_stage" => Some(SymbolKind::ShaderStage),
             "struct" => Some(SymbolKind::Struct),
             "class" => Some(SymbolKind::Class),
+            "interface" | "iface" => Some(SymbolKind::Interface),
             "enum" => Some(SymbolKind::Enum),
             "trait" => Some(SymbolKind::Trait),
             "impl" => Some(SymbolKind::Impl),

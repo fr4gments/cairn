@@ -119,13 +119,13 @@ pub fn handle_json_rpc_line(
             if !is_known_tool(name) {
                 Err((-32602, format!("unknown tool: {name}")))
             } else {
-                if auto_refresh
-                    && let Err(err) = scanner::scan_repo(repo_root, db, false)
-                {
-                    eprintln!("cairn mcp: auto-refresh error: {err}");
-                }
+                let prep = if auto_refresh {
+                    scanner::scan_repo(repo_root, db, false).map(|_| ())
+                } else {
+                    db.check_schema()
+                };
 
-                match dispatch_tool(name, &args, repo_root, db) {
+                match prep.and_then(|()| dispatch_tool(name, &args, repo_root, db)) {
                     Ok(text) => Ok(json!({
                         "content": [{ "type": "text", "text": text }]
                     })),
@@ -183,14 +183,14 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
             let q = req_str(args, "query")?;
             let lang = match args.get("lang").and_then(|v| v.as_str()) {
                 Some(s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, or cpp)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
                 })?),
                 None => None,
             };
             let kind = match args.get("kind").and_then(|v| v.as_str()) {
                 Some(s) => Some(SymbolKind::from_str_loose(s).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "unknown kind '{s}' (expected fn, method, shader, struct, class, enum, trait, impl, type, const, static, binding, mod, or macro)"
+                        "unknown kind '{s}' (expected fn, method, shader, struct, class, interface, enum, trait, impl, type, const, static, binding, mod, or macro)"
                     )
                 })?),
                 None => None,
@@ -224,7 +224,7 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
         "cairn_hotspots" => {
             let lang = match args.get("lang").and_then(|v| v.as_str()) {
                 Some(s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, or cpp)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
                 })?),
                 None => None,
             };
@@ -245,7 +245,7 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
             let q = req_str(args, "query")?;
             let lang = match args.get("lang").and_then(|v| v.as_str()) {
                 Some(s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, or cpp)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
                 })?),
                 None => None,
             };
@@ -301,7 +301,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search query." },
-                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python, cpp)." },
+                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python, cpp, javascript, typescript)." },
                     "kind": { "type": "string", "description": "Optional symbol kind filter (fn, method, struct, shader, ...)." },
                     "limit": { "type": "integer", "description": "Max results (default 25)." }
                 },
@@ -365,7 +365,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python, cpp)." },
+                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python, cpp, javascript, typescript)." },
                     "by": { "type": "string", "description": "Sort key: score, fan-in, fan-out, or size (default score)." },
                     "limit": { "type": "integer", "description": "Max symbols to return (default 15, max 200)." }
                 }
@@ -378,7 +378,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search query or target (file:symbol, #id)." },
-                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python, cpp)." },
+                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python, cpp, javascript, typescript)." },
                     "max_symbols": { "type": "integer", "description": "Max symbols to expand with source (default 3, max 8)." },
                     "max_lines": { "type": "integer", "description": "Strict total output line budget (default 140, range 20..=500)." }
                 },
@@ -465,7 +465,7 @@ mod tests {
         assert!(text.contains("alpha"));
 
         let bad_lang = handle_json_rpc_line(
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cairn_find","arguments":{"query":"alpha","lang":"ts"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cairn_find","arguments":{"query":"alpha","lang":"cobol"}}}"#,
             root,
             &mut db,
             false,
@@ -547,5 +547,34 @@ mod tests {
         assert!(explore_text.contains("fn alpha()"));
         assert!(explore_text.lines().count() <= 30);
         let _ = std::fs::remove_dir_all(&explore_dir);
+    }
+
+    #[test]
+    fn mcp_returns_error_when_db_upgraded_to_newer_schema() {
+        let dir = std::env::temp_dir().join(format!("cairn-mcp-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("index.db");
+        let mut db = Database::open(&db_path).unwrap();
+        db.set_meta("schema_version", "99").unwrap();
+
+        for auto_refresh in [true, false] {
+            let resp = handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cairn_map","arguments":{}}}"#,
+                &dir,
+                &mut db,
+                auto_refresh,
+            )
+            .unwrap();
+            let val: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(val["result"]["isError"], true);
+            let text = val["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains("upgraded to schema version 99"),
+                "unexpected error (auto_refresh={auto_refresh}): {text}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

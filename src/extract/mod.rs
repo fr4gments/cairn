@@ -1,4 +1,5 @@
 pub mod cpp;
+pub mod js;
 pub mod python;
 pub mod rust;
 pub mod wgsl;
@@ -87,7 +88,25 @@ pub fn extract_file(language: Language, source: &str) -> Result<ExtractedFile> {
         Language::Wgsl => wgsl::WgslExtractor.extract(source),
         Language::Python => python::PythonExtractor.extract(source),
         Language::Cpp => cpp::CppExtractor.extract(source),
+        Language::JavaScript => js::JavaScriptExtractor.extract(source),
+        Language::TypeScript => js::TypeScriptExtractor.extract(source),
     }
+}
+
+pub fn extract_file_for_path(
+    language: Language,
+    path: &std::path::Path,
+    source: &str,
+) -> Result<ExtractedFile> {
+    if language == Language::TypeScript
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tsx"))
+    {
+        return js::TsxExtractor.extract(source);
+    }
+    extract_file(language, source)
 }
 
 #[cfg(test)]

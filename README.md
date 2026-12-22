@@ -9,22 +9,28 @@ Instead of burning thousands of tokens reading entire 1,000+ line source files j
 - **Cross-file Rust ↔ WGSL linking** — resolves `include_str!`, `include_bytes!`, `include!` (including nested calls inside `concat!(...)`) and links WGSL calls across concatenated shader modules.
 - **Dual interface** — compact plain-text CLI and stdio JSON-RPC 2.0 **MCP server** sharing the same query engine.
 
-## Status (v0.4)
+## Status (v0.5)
 
 Supported languages:
 - **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting), `use` imports, and `include_*!` links.
 - **WGSL** (`.wgsl`) — shader stages (`@vertex`, `@fragment`, `@compute`), functions, structs, `@group/@binding` uniforms/textures, consts, aliases, user function calls (with intrinsic filtering), and uniform/binding reads.
 - **Python** (`.py`, `.pyi`) — classes, functions (including `async def` and decorators), methods (with `self.`/`cls.` rewriting to `Class::method`), uppercase constants, docstrings, calls (with builtin filtering), and `import` statements.
 - **C++** (`.cpp`, `.cc`, `.cxx`, `.c++`, `.hpp`, `.hh`, `.hxx`, `.h++`, `.h`, `.ipp`, `.tpp`, `.inl`) — namespaces, classes, structs, unions, enums, templates, functions, methods (including out-of-line `Class::method` and header declarations), type aliases (`using` / `typedef`), `#define` constants/macros, calls (with `this->` rewriting and stdlib noise filtering), and `#include "..."` cross-file links.
+- **JavaScript** (`.js`, `.mjs`, `.cjs`, `.jsx`) — functions, async/generator functions, arrow/function expressions, classes, methods, class arrow fields, uppercase/exported constants, CommonJS `exports.*` / `module.exports.*` and `require(...)`, ESM `import`/`export ... from`, dynamic `import(...)`, JSX component render edges, `this.` rewriting, and global/prototype noise filtering.
+- **TypeScript / TSX** (`.ts`, `.mts`, `.cts`, `.tsx`, `.d.ts`) — everything from JavaScript plus interfaces, type aliases, enums, namespaces, overload/abstract/ambient declarations (`is_declaration`), NodeNext `.js`→`.ts` remapping, extensionless & `index.*` barrel resolution, and JS↔TS cross-file call linking.
 
 Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
-- C, JavaScript/TypeScript, HTML/CSS, Assembly.
+- C, HTML/CSS, Assembly.
 
-## Benchmarks (v0.4.0)
+Known limitations:
+- **Inherited methods**: `this.` / `self.` / `this->` calls (JS/TS, Python, C++) are qualified to the enclosing class (`Sub::method`) without walking inheritance hierarchies, so `callers Base::method` will not include calls made on a subclass instance via `this.method()`.
+- TypeScript `export import x = require(...)` re-export syntax does not emit an include/import edge.
 
-Single native release binary: **12 MB** (4 bundled tree-sitter grammars: Rust, WGSL, Python, C++ — no runtime, no background daemon).
+## Benchmarks
 
-Measured on Linux x86-64 (release build, median of 3–5 runs for cold scans, incremental updates, warm checks, and `--no-refresh` queries):
+Single native release binary: **15 MB** (6 bundled tree-sitter grammars: Rust, WGSL, Python, C++, JavaScript, TypeScript/TSX — no runtime, no background daemon).
+
+Measured on Linux x86-64 (release build, median of 3–5 runs; timings originally collected on v0.2.0–v0.3.0, with the 4,000-file workload verified equivalent on v0.4.0):
 
 | Workload | Cold scan | Single-file edit (incremental) | Warm no-change check | Query (`find` / `callers` / `impact` / `explore`) | Index size |
 |---|---:|---:|---:|---:|---:|
@@ -44,7 +50,7 @@ Estimated token footprint (`chars / 4`) on real navigation tasks across the two 
 | Locate & inspect 1 method + callers in a 3,231-line Python file (`explore`) | 1 file (3,231 lines) | ~37,303 tok | **~172 tok** | **-99.5%** (217×) |
 | Inspect a Python method + 1-hop callers (`explore`) | 3 files (1,300 lines) | ~13,044 tok | **~488 tok** | **-96.3%** (27×) |
 
-> *Note: baselines compare against reading the involved files in full. Agents using `grep` + partial line ranges save less than raw full-file reads (typically **70–95%** in practice depending on file sizes and retries), while `explore` also collapses 3–5 sequential tool turns into a single call.*
+> *Note: baselines compare against reading the involved files in full. Compared to agents using `grep` plus targeted line-range reads, net savings are smaller because `grep` already avoids full-file reads, while `explore` still cuts round-trips by collapsing search, source slicing, and 1-hop call-graph lookup into a single call.*
 
 ## Install
 
@@ -127,7 +133,7 @@ Run `cairn` as a stdio MCP server exposing 9 tools (`cairn_map`, `cairn_outline`
 
 ```text
 Code navigation: `cairn` is installed globally with a SQLite index stored outside the repo that refreshes automatically on every query (no manual scan needed).
-Before reading large `.rs`, `.wgsl`, `.py`, or `.cpp`/`.hpp` files, locate symbols and dependencies with:
+Before reading large `.rs`, `.wgsl`, `.py`, `.cpp`/`.hpp`, `.js`/`.jsx`, or `.ts`/`.tsx` files, locate symbols and dependencies with:
 - `cairn explore "<query>"` (single-shot context pack: search + exact source + 1-hop callers/callees/includes, strictly line-budgeted)
 - `cairn find <query>` / `cairn outline <file>`
 - `cairn show <file:symbol>` (reads only the symbol's exact lines; prefer `file:symbol` over `#id`)
@@ -150,7 +156,7 @@ Before reading large `.rs`, `.wgsl`, `.py`, or `.cpp`/`.hpp` files, locate symbo
 ## Architecture
 
 - `src/model.rs` — normalized symbol, edge, and report types.
-- `src/extract/` — pluggable tree-sitter extractors (`rust.rs`, `wgsl.rs`, `python.rs`).
+- `src/extract/` — pluggable tree-sitter extractors (`rust.rs`, `wgsl.rs`, `python.rs`, `cpp.rs`, `js.rs`).
 - `src/db.rs` — SQLite schema (`meta`, `files`, `symbols`, `edges`, `symbols_fts` FTS5) + cross-file edge resolver.
 - `src/scanner.rs` — `.gitignore`-aware incremental scanner (`ignore` crate).
 - `src/query.rs` — target resolver and compact plain-text formatters.

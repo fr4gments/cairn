@@ -10,8 +10,8 @@ use crate::model::{
     HotspotSort, Language, SymbolKind, SymbolRecord,
 };
 
-const SCHEMA_VERSION: &str = "5";
-const SCHEMA_VERSION_NUM: u32 = 5;
+const SCHEMA_VERSION: &str = "6";
+const SCHEMA_VERSION_NUM: u32 = 6;
 
 /// A parsed file ready to be applied inside a single atomic scan transaction.
 #[derive(Debug, Clone)]
@@ -218,6 +218,17 @@ impl Database {
                 );
             }
         }
+        if has_files && current_version.as_deref() == Some("5") {
+            // v5 -> v6 only marks the index as JS/TS-aware so older v5 processes
+            // refuse to drop newly indexed JS/TS files; no re-extraction needed.
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SCHEMA_VERSION],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
         if has_files && matches!(current_version.as_deref(), Some("2") | Some("3") | Some("4")) {
             if current_version.as_deref() == Some("2") {
                 tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);")?;
@@ -345,6 +356,15 @@ impl Database {
             map.insert(meta.path.clone(), meta);
         }
         Ok(map)
+    }
+
+    pub fn check_schema(&mut self) -> Result<()> {
+        if schema_is_current(&self.conn)? {
+            return Ok(());
+        }
+        ensure_schema_not_newer(&self.conn)?;
+        // DB was recreated/downgraded to an older schema while this handle was open.
+        self.init_schema()
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
@@ -827,7 +847,11 @@ impl Database {
              LEFT JOIN files df ON df.id = e.dst_file_id
              LEFT JOIN symbols ds ON ds.id = e.dst_symbol_id
              WHERE e.dst_symbol_id = ?1
-                OR (e.dst_name = ?2 AND sf.language = ?3 AND e.kind IN ('calls', 'reads_uniform')
+                OR (e.dst_name = ?2
+                    AND (sf.language = ?3
+                         OR (sf.language IN ('javascript', 'typescript')
+                             AND ?3 IN ('javascript', 'typescript')))
+                    AND e.kind IN ('calls', 'reads_uniform')
                     AND (e.dst_symbol_id IS NULL OR e.confidence = 'ambiguous'))
              ORDER BY sf.path ASC, e.line ASC",
         )?;
@@ -1197,15 +1221,32 @@ fn resolve_single_edge(
 
     let resolved = match edge.kind {
         EdgeKind::IncludesFile => {
-            let normalized = resolve_relative_path(src_path, &edge.dst_name);
-            if let Some(&fid) = file_by_path.get(&normalized) {
-                (None, Some(fid), Confidence::Exact)
+            if matches!(src_lang.as_str(), "javascript" | "typescript") {
+                let Some(normalized) = resolve_relative_path_checked(src_path, &edge.dst_name)
+                else {
+                    return Some((None, None, Confidence::Unresolved));
+                };
+                if !normalized.is_empty()
+                    && let Some(&fid) = file_by_path.get(&normalized)
+                {
+                    (None, Some(fid), Confidence::Exact)
+                } else {
+                    match resolve_js_ts_include(&normalized, src_lang, file_by_path) {
+                        Some(fid) => (None, Some(fid), Confidence::Exact),
+                        None => (None, None, Confidence::Unresolved),
+                    }
+                }
             } else {
-                let norm_dst = edge.dst_name.replace('\\', "/");
-                let suffix = norm_dst.trim_start_matches("./");
-                match suffix_index.get(suffix) {
-                    Some(&Some(fid)) => (None, Some(fid), Confidence::Exact),
-                    _ => (None, None, Confidence::Unresolved),
+                let normalized = resolve_relative_path(src_path, &edge.dst_name);
+                if let Some(&fid) = file_by_path.get(&normalized) {
+                    (None, Some(fid), Confidence::Exact)
+                } else {
+                    let norm_dst = edge.dst_name.replace('\\', "/");
+                    let suffix = norm_dst.trim_start_matches("./");
+                    match suffix_index.get(suffix) {
+                        Some(&Some(fid)) => (None, Some(fid), Confidence::Exact),
+                        _ => (None, None, Confidence::Unresolved),
+                    }
                 }
             }
         }
@@ -1218,11 +1259,18 @@ fn resolve_single_edge(
             by_name,
         ),
         EdgeKind::Imports | EdgeKind::UsesType => {
+            if edge.kind == EdgeKind::Imports
+                && matches!(src_lang.as_str(), "javascript" | "typescript")
+            {
+                return Some((None, None, Confidence::Unresolved));
+            }
             if let Some(cands) = by_qualified.get(&edge.dst_name) {
-                let same_lang: Vec<&SymLookupEntry> =
-                    cands.iter().filter(|c| c.language == *src_lang).collect();
-                if same_lang.len() == 1 {
-                    (Some(same_lang[0].id), None, Confidence::Exact)
+                let compat: Vec<&SymLookupEntry> = cands
+                    .iter()
+                    .filter(|c| languages_compatible(src_lang, &c.language))
+                    .collect();
+                if compat.len() == 1 {
+                    (Some(compat[0].id), None, Confidence::Exact)
                 } else {
                     (None, None, Confidence::Unresolved)
                 }
@@ -1710,6 +1758,96 @@ fn resolve_relative_path(src_file_path: &str, relative: &str) -> String {
     stack.join("/")
 }
 
+fn resolve_relative_path_checked(src_file_path: &str, relative: &str) -> Option<String> {
+    let src_dir = parent_dir(src_file_path);
+    let combined = if src_dir.is_empty() {
+        relative.replace('\\', "/")
+    } else {
+        format!("{src_dir}/{}", relative.replace('\\', "/"))
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    for part in combined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            seg => stack.push(seg),
+        }
+    }
+    Some(stack.join("/"))
+}
+
+fn languages_compatible(src_lang: &str, dst_lang: &str) -> bool {
+    src_lang == dst_lang
+        || matches!(
+            (src_lang, dst_lang),
+            ("javascript", "typescript") | ("typescript", "javascript")
+        )
+}
+
+fn resolve_js_ts_include(
+    normalized: &str,
+    src_lang: &str,
+    file_by_path: &HashMap<String, i64>,
+) -> Option<i64> {
+    let base = normalized.trim_end_matches('/');
+
+    if !base.is_empty() {
+        // 1. TS NodeNext extension remapping (e.g. `import "./foo.js"` -> `foo.ts`).
+        const REMAPS: &[(&str, &[&str])] = &[
+            (".js", &[".ts", ".tsx", ".d.ts", ".jsx"]),
+            (".jsx", &[".tsx", ".ts"]),
+            (".mjs", &[".mts"]),
+            (".cjs", &[".cts"]),
+        ];
+        for &(from_ext, to_exts) in REMAPS {
+            if let Some(stem) = base.strip_suffix(from_ext) {
+                for &to_ext in to_exts {
+                    if let Some(&fid) = file_by_path.get(&format!("{stem}{to_ext}")) {
+                        return Some(fid);
+                    }
+                }
+            }
+        }
+    }
+
+    let exts: &[&str] = if src_lang == "typescript" {
+        &[
+            ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".d.ts",
+        ]
+    } else {
+        &[
+            ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".d.ts",
+        ]
+    };
+
+    if !base.is_empty() {
+        // 2. Extensionless file resolution (`./utils` -> `utils.ts`).
+        for &ext in exts {
+            if let Some(&fid) = file_by_path.get(&format!("{base}{ext}")) {
+                return Some(fid);
+            }
+        }
+    }
+
+    // 3. Directory barrel resolution (`./components` -> `components/index.tsx`,
+    //    or `.` / `..` at repo root -> `index.js`).
+    let index_prefix = if base.is_empty() {
+        "index".to_string()
+    } else {
+        format!("{base}/index")
+    };
+    for &ext in exts {
+        if let Some(&fid) = file_by_path.get(&format!("{index_prefix}{ext}")) {
+            return Some(fid);
+        }
+    }
+
+    None
+}
+
 fn prefer_definitions<'a, T: HasSymInfo>(cands: &[&'a T]) -> Vec<&'a T> {
     let defs: Vec<&'a T> = cands.iter().copied().filter(|c| !c.is_declaration()).collect();
     if defs.is_empty() {
@@ -1730,21 +1868,19 @@ fn resolve_callable<T>(
 where
     T: HasSymInfo,
 {
-    // 1. Exact match in by_qualified (or namespace-suffix fallback), strictly within same language.
+    // 1. Exact match in by_qualified (or namespace-suffix fallback), within compatible language(s).
     let mut qual_cands: Vec<&T> = Vec::new();
     if let Some(cands) = by_qualified.get(dst_name) {
-        qual_cands.extend(cands.iter().filter(|c| c.language() == src_lang));
+        qual_cands.extend(cands.iter().filter(|c| languages_compatible(src_lang, c.language())));
     }
     if qual_cands.is_empty()
         && let Some((_, tail)) = dst_name.rsplit_once("::")
         && let Some(cands) = by_name.get(tail)
     {
         let suffix = format!("::{dst_name}");
-        qual_cands.extend(
-            cands
-                .iter()
-                .filter(|c| c.language() == src_lang && c.qualified_name().ends_with(&suffix)),
-        );
+        qual_cands.extend(cands.iter().filter(|c| {
+            languages_compatible(src_lang, c.language()) && c.qualified_name().ends_with(&suffix)
+        }));
     }
     if !qual_cands.is_empty() {
         let effective = prefer_definitions(&qual_cands);
@@ -1762,12 +1898,15 @@ where
         return (Some(effective[0].id()), None, Confidence::Ambiguous);
     }
 
-    // 2. Match in by_name, strictly within the same language.
+    // 2. Match in by_name, within compatible language(s).
     let Some(cands) = by_name.get(dst_name) else {
         return (None, None, Confidence::Unresolved);
     };
 
-    let same_lang: Vec<&T> = cands.iter().filter(|c| c.language() == src_lang).collect();
+    let same_lang: Vec<&T> = cands
+        .iter()
+        .filter(|c| languages_compatible(src_lang, c.language()))
+        .collect();
     if same_lang.is_empty() {
         return (None, None, Confidence::Unresolved);
     }
@@ -2882,7 +3021,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "5");
+        assert_eq!(ver, "6");
 
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
@@ -2927,9 +3066,83 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "5");
+        assert_eq!(ver, "6");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrating_v5_to_v6_is_in_place_without_forcing_rust_reindex() {
+        let dir = std::env::temp_dir().join(format!("cairn-mig-v5-v6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("v5.db");
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO files(id, path, language, mtime_ns, size_bytes, line_count)
+                     VALUES (1, 'src/lib.rs', 'rust', 123, 10, 1)",
+                    [],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE meta SET value = '5' WHERE key = 'schema_version'",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        let ver: String = db
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, "6");
+        let files = db.get_all_files().unwrap();
+        assert_eq!(files["src/lib.rs"].mtime_ns, 123);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_schema_fails_on_newer_and_heals_older_recreated_db() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.conn
+            .execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        let err = db.check_schema().unwrap_err();
+        assert!(
+            err.to_string().contains("upgraded to schema version 99"),
+            "unexpected error: {err}"
+        );
+
+        // Simulate an older binary recreating/downgrading meta to v4 on an open handle.
+        db.conn
+            .execute(
+                "UPDATE meta SET value = '4' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        db.check_schema().unwrap();
+        let ver: String = db
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, "6");
     }
 
     #[test]
@@ -2957,5 +3170,319 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ver, "99");
+    }
+
+    #[test]
+    fn resolves_js_ts_cross_language_calls_and_node_imports() {
+        let mut db = Database::open_in_memory().unwrap();
+
+        let js_helper = PendingFileUpdate {
+            path: "src/legacy.js".to_string(),
+            lang: Language::JavaScript,
+            mtime_ns: 1,
+            size_bytes: 50,
+            line_count: 3,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "legacySum", "legacySum", 1, 3)],
+                edges: vec![],
+            },
+        };
+        let ts_utils = PendingFileUpdate {
+            path: "src/utils.ts".to_string(),
+            lang: Language::TypeScript,
+            mtime_ns: 1,
+            size_bytes: 50,
+            line_count: 3,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "formatVal", "formatVal", 1, 3)],
+                edges: vec![],
+            },
+        };
+        let ts_utils_dts = PendingFileUpdate {
+            path: "src/utils.d.ts".to_string(),
+            lang: Language::TypeScript,
+            mtime_ns: 1,
+            size_bytes: 30,
+            line_count: 1,
+            extracted: ExtractedFile {
+                symbols: vec![ExtractedSymbol {
+                    parent_index: None,
+                    kind: SymbolKind::Function,
+                    name: "formatVal".to_string(),
+                    qualified_name: "formatVal".to_string(),
+                    signature: "declare function formatVal()".to_string(),
+                    doc: String::new(),
+                    start_line: 1,
+                    end_line: 1,
+                    is_declaration: true,
+                }],
+                edges: vec![],
+            },
+        };
+        let tsx_barrel = PendingFileUpdate {
+            path: "src/components/index.tsx".to_string(),
+            lang: Language::TypeScript,
+            mtime_ns: 1,
+            size_bytes: 40,
+            line_count: 3,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "Card", "Card", 1, 3)],
+                edges: vec![],
+            },
+        };
+        let other_nope = PendingFileUpdate {
+            path: "other/nope.ts".to_string(),
+            lang: Language::TypeScript,
+            mtime_ns: 1,
+            size_bytes: 20,
+            line_count: 1,
+            extracted: ExtractedFile {
+                symbols: vec![],
+                edges: vec![],
+            },
+        };
+        let app_ts = PendingFileUpdate {
+            path: "src/app.ts".to_string(),
+            lang: Language::TypeScript,
+            mtime_ns: 1,
+            size_bytes: 120,
+            line_count: 10,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "main", "main", 1, 10)],
+                edges: vec![
+                    ExtractedEdge {
+                        src_symbol_index: Some(0),
+                        dst_name: "legacySum".to_string(),
+                        kind: EdgeKind::Calls,
+                        line: 5,
+                    },
+                    ExtractedEdge {
+                        src_symbol_index: Some(0),
+                        dst_name: "formatVal".to_string(),
+                        kind: EdgeKind::Calls,
+                        line: 6,
+                    },
+                    ExtractedEdge {
+                        src_symbol_index: None,
+                        dst_name: "./utils".to_string(),
+                        kind: EdgeKind::IncludesFile,
+                        line: 1,
+                    },
+                    ExtractedEdge {
+                        src_symbol_index: None,
+                        dst_name: "./utils.js".to_string(),
+                        kind: EdgeKind::IncludesFile,
+                        line: 2,
+                    },
+                    ExtractedEdge {
+                        src_symbol_index: None,
+                        dst_name: "./components".to_string(),
+                        kind: EdgeKind::IncludesFile,
+                        line: 3,
+                    },
+                    ExtractedEdge {
+                        src_symbol_index: None,
+                        dst_name: "./nope".to_string(),
+                        kind: EdgeKind::IncludesFile,
+                        line: 4,
+                    },
+                ],
+            },
+        };
+
+        db.apply_scan_batch(
+            &[js_helper, ts_utils, ts_utils_dts, tsx_barrel, other_nope, app_ts],
+            &[],
+            "/repo",
+            1,
+        )
+        .unwrap();
+
+        let main_sym = db.find_symbols_by_name("main", None).unwrap().remove(0);
+        let legacy_sym = db.find_symbols_by_name("legacySum", None).unwrap().remove(0);
+        let fmt_impl = db
+            .find_symbols_by_name("formatVal", Some("src/utils.ts"))
+            .unwrap()
+            .remove(0);
+        let out_calls = db.outgoing_edges_for_symbol(main_sym.id).unwrap();
+        let legacy_edge = out_calls.iter().find(|e| e.dst_name == "legacySum").unwrap();
+        assert_eq!(legacy_edge.confidence, Confidence::Exact);
+        assert_eq!(legacy_edge.dst_symbol_id, Some(legacy_sym.id));
+
+        let fmt_edge = out_calls.iter().find(|e| e.dst_name == "formatVal").unwrap();
+        assert_eq!(fmt_edge.confidence, Confidence::Exact);
+        assert_eq!(fmt_edge.dst_symbol_id, Some(fmt_impl.id));
+
+        let app_fid = db.get_all_files().unwrap()["src/app.ts"].id;
+        let mut inc_stmt = db
+            .conn
+            .prepare(
+                "SELECT e.dst_name, f.path, e.confidence
+                 FROM edges e
+                 LEFT JOIN files f ON f.id = e.dst_file_id
+                 WHERE e.src_file_id = ?1 AND e.kind = 'includes_file'",
+            )
+            .unwrap();
+        let incs: HashMap<String, (Option<String>, String)> = inc_stmt
+            .query_map(params![app_fid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?),
+                ))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+
+        assert_eq!(incs["./utils"], (Some("src/utils.ts".to_string()), "exact".to_string()));
+        assert_eq!(incs["./utils.js"], (Some("src/utils.ts".to_string()), "exact".to_string()));
+        assert_eq!(
+            incs["./components"],
+            (Some("src/components/index.tsx".to_string()), "exact".to_string())
+        );
+        assert_eq!(incs["./nope"], (None, "unresolved".to_string()));
+    }
+
+    #[test]
+    fn js_ts_root_index_resolution_and_external_import_isolation() {
+        let mut db = Database::open_in_memory().unwrap();
+
+        let root_index = PendingFileUpdate {
+            path: "index.js".to_string(),
+            lang: Language::JavaScript,
+            mtime_ns: 1,
+            size_bytes: 30,
+            line_count: 2,
+            extracted: ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "debug", "debug", 1, 2)],
+                edges: vec![],
+            },
+        };
+        let root_a = PendingFileUpdate {
+            path: "a.js".to_string(),
+            lang: Language::JavaScript,
+            mtime_ns: 1,
+            size_bytes: 60,
+            line_count: 4,
+            extracted: ExtractedFile {
+                symbols: vec![],
+                edges: vec![
+                    ExtractedEdge {
+                        src_symbol_index: None,
+                        dst_name: ".".to_string(),
+                        kind: EdgeKind::IncludesFile,
+                        line: 1,
+                    },
+                    ExtractedEdge {
+                        src_symbol_index: None,
+                        dst_name: "./".to_string(),
+                        kind: EdgeKind::IncludesFile,
+                        line: 2,
+                    },
+                    ExtractedEdge {
+                        src_symbol_index: None,
+                        dst_name: "..".to_string(),
+                        kind: EdgeKind::IncludesFile,
+                        line: 3,
+                    },
+                    ExtractedEdge {
+                        src_symbol_index: None,
+                        dst_name: "debug".to_string(),
+                        kind: EdgeKind::Imports,
+                        line: 4,
+                    },
+                ],
+            },
+        };
+        let test_unit = PendingFileUpdate {
+            path: "test/unit.js".to_string(),
+            lang: Language::JavaScript,
+            mtime_ns: 1,
+            size_bytes: 40,
+            line_count: 2,
+            extracted: ExtractedFile {
+                symbols: vec![],
+                edges: vec![
+                    ExtractedEdge {
+                        src_symbol_index: None,
+                        dst_name: "..".to_string(),
+                        kind: EdgeKind::IncludesFile,
+                        line: 1,
+                    },
+                    ExtractedEdge {
+                        src_symbol_index: None,
+                        dst_name: "../".to_string(),
+                        kind: EdgeKind::IncludesFile,
+                        line: 2,
+                    },
+                ],
+            },
+        };
+
+        db.apply_scan_batch(&[root_index, root_a, test_unit], &[], "/repo", 1)
+            .unwrap();
+
+        let files = db.get_all_files().unwrap();
+        let mut stmt = db
+            .conn
+            .prepare(
+                "SELECT e.dst_name, e.kind, f.path, e.dst_symbol_id, e.confidence
+                 FROM edges e
+                 LEFT JOIN files f ON f.id = e.dst_file_id
+                 WHERE e.src_file_id = ?1",
+            )
+            .unwrap();
+
+        let a_edges: HashMap<(String, String), (Option<String>, Option<i64>, String)> = stmt
+            .query_map(params![files["a.js"].id], |r| {
+                Ok((
+                    (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                    (
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, String>(4)?,
+                    ),
+                ))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+
+        assert_eq!(
+            a_edges[&(".".to_string(), "includes_file".to_string())],
+            (Some("index.js".to_string()), None, "exact".to_string())
+        );
+        assert_eq!(
+            a_edges[&("./".to_string(), "includes_file".to_string())],
+            (Some("index.js".to_string()), None, "exact".to_string())
+        );
+        assert_eq!(
+            a_edges[&("..".to_string(), "includes_file".to_string())],
+            (None, None, "unresolved".to_string())
+        );
+        assert_eq!(
+            a_edges[&("debug".to_string(), "imports".to_string())],
+            (None, None, "unresolved".to_string())
+        );
+
+        let u_edges: HashMap<String, (Option<String>, String)> = stmt
+            .query_map(params![files["test/unit.js"].id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, Option<String>>(2)?, r.get::<_, String>(4)?),
+                ))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+
+        assert_eq!(
+            u_edges[".."],
+            (Some("index.js".to_string()), "exact".to_string())
+        );
+        assert_eq!(
+            u_edges["../"],
+            (Some("index.js".to_string()), "exact".to_string())
+        );
     }
 }

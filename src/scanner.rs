@@ -6,7 +6,7 @@ use anyhow::Result;
 use ignore::WalkBuilder;
 
 use crate::db::{Database, PendingFileUpdate};
-use crate::extract::extract_file;
+use crate::extract::extract_file_for_path;
 use crate::model::{ExtractedFile, Language, ScanReport};
 
 /// Maximum source file size parsed by tree-sitter (2 MiB).
@@ -18,6 +18,7 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
         .canonicalize()
         .unwrap_or_else(|_| repo_root.to_path_buf());
 
+    db.check_schema()?;
     let existing = db.get_all_files()?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut updates: Vec<PendingFileUpdate> = Vec::new();
@@ -88,7 +89,7 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
             match std::fs::read_to_string(path) {
                 Ok(source) => {
                     let lc = source.lines().count() as u32;
-                    match extract_file(lang, &source) {
+                    match extract_file_for_path(lang, path, &source) {
                         Ok(ex) => (lc, ex),
                         Err(err) => {
                             eprintln!("cairn: warning: failed to parse {rel_str}: {err}");
@@ -151,8 +152,24 @@ fn is_skipped_path(repo_root: &Path, rel_path: &str) -> bool {
         ".mypy_cache",
         ".pytest_cache",
         "CMakeFiles",
+        "node_modules",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".parcel-cache",
     ];
     let segments: Vec<&str> = rel_path.split('/').collect();
+    if let Some(last) = segments.last() {
+        let lower = last.to_ascii_lowercase();
+        if lower.ends_with(".min.js")
+            || lower.ends_with(".min.mjs")
+            || lower.ends_with(".min.cjs")
+            || lower.ends_with(".bundle.js")
+        {
+            return true;
+        }
+    }
     for (idx, seg) in segments.iter().enumerate() {
         if ALWAYS_SKIP.contains(seg) || seg.starts_with("cmake-build-") {
             return true;
@@ -191,10 +208,18 @@ mod tests {
         assert!(is_skipped_path(&dir, ".venv/lib/python3.12/site.py"));
         assert!(is_skipped_path(&dir, "app/venv/bin/activate.py"));
         assert!(is_skipped_path(&dir, ".pytest_cache/v/cache.py"));
+        assert!(is_skipped_path(&dir, "node_modules/pkg/index.js"));
+        assert!(is_skipped_path(&dir, ".next/server/app.js"));
+        assert!(is_skipped_path(&dir, "static/app.min.js"));
+        assert!(is_skipped_path(&dir, "dist/app.bundle.js"));
         assert!(!is_skipped_path(&dir, "src/target/mod.rs"));
+        assert!(!is_skipped_path(&dir, "src/coverage/mod.rs"));
         assert!(!is_skipped_path(&dir, "src/main.rs"));
         assert!(!is_skipped_path(&dir, "shaders/peint.wgsl"));
         assert!(!is_skipped_path(&dir, "scripts/train.py"));
+        assert!(!is_skipped_path(&dir, "src/app.ts"));
+        assert!(!is_skipped_path(&dir, "src/Button.tsx"));
+        assert!(!is_skipped_path(&dir, "lib/util.mjs"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

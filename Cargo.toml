@@ -1,6 +1,6 @@
 [package]
 name = "cairn"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Lightweight SQLite code-graph and symbol index for AI coding agents (CLI + MCP)"
 readme = "README.md"
@@ -16,8 +16,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tree-sitter = "0.25"
 tree-sitter-cpp = "0.23.4"
+tree-sitter-javascript = "0.25"
 tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23.2"
 tree-sitter-wgsl-bevy = "0.1.4"
 
 [profile.release]

@@ -154,14 +154,14 @@ fn main() -> Result<()> {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
             let lang_filter = match lang {
                 Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, or cpp)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
                 })?),
                 None => None,
             };
             let kind_filter = match kind {
                 Some(ref s) => Some(SymbolKind::from_str_loose(s).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "unknown kind '{s}' (expected fn, method, shader, struct, class, enum, trait, impl, type, const, static, binding, mod, or macro)"
+                        "unknown kind '{s}' (expected fn, method, shader, struct, class, interface, enum, trait, impl, type, const, static, binding, mod, or macro)"
                     )
                 })?),
                 None => None,
@@ -200,7 +200,7 @@ fn main() -> Result<()> {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
             let lang_filter = match lang {
                 Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, or cpp)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
                 })?),
                 None => None,
             };
@@ -220,7 +220,7 @@ fn main() -> Result<()> {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
             let lang_filter = match lang {
                 Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, or cpp)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
                 })?),
                 None => None,
             };
