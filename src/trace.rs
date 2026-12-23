@@ -1254,7 +1254,10 @@ fn expand_symbol_endpoints(
         })
         .collect();
 
-    // Files declaring another type of the same name: its methods belong to that type.
+    // Files declaring another type of the same name: its methods belong to that type. Files that
+    // also declare a matched type are kept, the qualified name decides there.
+    let own_types: HashSet<(i64, &str)> =
+        owner_containers.iter().map(|c| (c.file_id, c.name.as_str())).collect();
     let other_types: HashSet<(i64, &str)> = all_symbols
         .iter()
         .filter(|s| {
@@ -1264,17 +1267,25 @@ fn expand_symbol_endpoints(
                 && !container_ids.contains(&s.id)
         })
         .map(|s| (s.file_id, s.name.as_str()))
+        .filter(|key| !own_types.contains(key))
         .collect();
 
     // Out-of-line Rust `mod foo;` declarations map to `<base>/foo.rs` or `<base>/foo/mod.rs`.
     let mut mod_files: HashSet<String> = HashSet::new();
+    let parents: HashSet<i64> = all_symbols.iter().filter_map(|s| s.parent_id).collect();
     for c in &containers {
-        if c.language == "rust" && c.kind == SymbolKind::Module {
+        // A module with children is inline (`mod foo { ... }`) and has no file of its own.
+        if c.language == "rust" && c.kind == SymbolKind::Module && !parents.contains(&c.id) {
             let (dir, fname) = c
                 .file_path
                 .rsplit_once('/')
                 .unwrap_or(("", c.file_path.as_str()));
-            let mod_base = if matches!(fname, "lib.rs" | "main.rs" | "mod.rs") {
+            // Every file directly in these folders is a crate root of its own.
+            let is_crate_root = matches!(
+                dir.rsplit('/').next(),
+                Some("bin" | "tests" | "benches" | "examples")
+            );
+            let mod_base = if is_crate_root || matches!(fname, "lib.rs" | "main.rs" | "mod.rs") {
                 dir.to_string()
             } else {
                 let stem = fname.strip_suffix(".rs").unwrap_or(fname);
@@ -2606,5 +2617,52 @@ def py_entry(s):
 
         let mod_out = cmd_trace(&db, &repo.root, "sub", "leaf", TraceOptions::default()).unwrap();
         assert!(mod_out.contains("Path 1 (1 hop"), "out-of-line mod sub -> leaf:\n{mod_out}");
+    }
+
+    #[test]
+    fn homonym_types_in_one_cpp_file_keep_their_own_methods() {
+        let repo = TempRepo::new("cpp_same_file_types");
+        repo.write(
+            "w.cpp",
+            "void leaf() {}\n\
+             namespace a { class W { public: void x(); }; }\n\
+             namespace b { class W { public: void go(); }; }\n\
+             void a::W::x() {}\n\
+             void b::W::go() { leaf(); }\n",
+        );
+
+        let db = repo.index();
+        let b_out = cmd_trace(&db, &repo.root, "b::W", "leaf", TraceOptions::default()).unwrap();
+        assert!(b_out.contains("b::W::go"), "b::W -> leaf:\n{b_out}");
+
+        let a_out = cmd_trace(&db, &repo.root, "a::W", "leaf", TraceOptions::default()).unwrap();
+        assert!(a_out.contains("No path found"), "a::W must not reach leaf:\n{a_out}");
+    }
+
+    #[test]
+    fn rust_mod_endpoints_follow_crate_roots_and_skip_inline_modules() {
+        let repo = TempRepo::new("mod_roots");
+        repo.write("src/lib.rs", "pub mod db;\n");
+        repo.write("src/db.rs", "pub fn open() { go(); }\nfn go() {}\n");
+        repo.write("src/main.rs", "mod db {\n    pub fn inline_only() {}\n}\nfn main() {}\n");
+        repo.write("tests/it.rs", "mod common;\n");
+        repo.write("tests/common/mod.rs", "pub fn setup() { test_leaf(); }\nfn test_leaf() {}\n");
+        repo.write("src/bin/tool.rs", "mod util;\nfn main() {}\n");
+        repo.write("src/bin/util.rs", "pub fn run() { bin_leaf(); }\nfn bin_leaf() {}\n");
+
+        let db = repo.index();
+        let trace = |from: &str, to: &str| {
+            cmd_trace(&db, &repo.root, from, to, TraceOptions::default()).unwrap()
+        };
+        // Files in `tests/` and `src/bin/` are crate roots: their modules sit next to them.
+        let common = trace("common", "test_leaf");
+        assert!(common.contains("Path 1 (1 hop"), "tests/it.rs mod common:\n{common}");
+        let util = trace("util", "bin_leaf");
+        assert!(util.contains("Path 1 (1 hop"), "src/bin/tool.rs mod util:\n{util}");
+
+        let lib_db = trace("src/lib.rs:db", "go");
+        assert!(lib_db.contains("Path 1 (1 hop"), "src/lib.rs mod db:\n{lib_db}");
+        let inline_db = trace("src/main.rs:db", "go");
+        assert!(inline_db.contains("No path found"), "inline mod db:\n{inline_db}");
     }
 }
