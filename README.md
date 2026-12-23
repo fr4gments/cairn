@@ -4,10 +4,30 @@ Lightweight SQLite code-graph and symbol index for AI coding agents (**CLI + MCP
 
 Instead of burning thousands of tokens reading entire 1,000+ line source files just to locate a function or trace callers, `cairn` indexes a repository into a local SQLite database stored **outside** the repository (`$XDG_CACHE_HOME/cairn/<hash>.db`, fallback `~/.cache/cairn/<hash>.db` on Unix or `%LOCALAPPDATA%\cairn\<hash>.db` on Windows, mode `0600`) using **tree-sitter + FTS5 + a call/include graph**, and serves compact, token-efficient answers to agents and developers.
 
-- **Single fast Rust binary** — no daemons, no LSP servers, no Python/Node runtime required.
-- **Incremental auto-refresh** — checks `(mtime, size)` in a few milliseconds before each query so the index never goes stale.
-- **Cross-file Rust ↔ WGSL linking** — resolves `include_str!`, `include_bytes!`, `include!` (including nested calls inside `concat!(...)`) and links WGSL calls across concatenated shader modules.
-- **Dual interface** — compact plain-text CLI and stdio JSON-RPC 2.0 **MCP server** sharing the same query engine.
+- **Single fast Rust binary** — 6 bundled tree-sitter grammars (Rust, WGSL, Python, C++, JavaScript, TypeScript/TSX), prebuilt binaries for Linux/macOS/Windows, no daemons, no LSP servers, no runtime required.
+- **1-turn context & execution tracing (`explore`, `trace`)** — `explore` packs search + exact source + 1-hop graph under a strict line budget; `trace` finds the shortest call/include chains `A → … → B` across files and languages with inline call-site snippets.
+- **Pre-commit diff blast radius (`impact --diff`)** — maps `git diff` (`--staged`, `--base main...HEAD`, untracked files) to modified and deleted/renamed symbols and lists every affected transitive caller.
+- **Read-only dead-code & reachability tree-shaking (`dead`)** — detects unused callables, dead-code islands (`A ↔ B`), and unreferenced files in repo-wide orphan mode or entry-point reachability mode (`--from main`).
+- **Cross-file & cross-language linking** — links Rust ↔ WGSL (`include_str!`, `include_bytes!`, `include!`, `concat!(...)`), JavaScript ↔ TypeScript/TSX (NodeNext `.js`→`.ts`, barrels, CommonJS/ESM, JSX), C++ `#include "..."`, and Rust `module::fn` / turbofish `f::<T>()` calls.
+- **Incremental auto-refresh & dual CLI + MCP interface** — checks `(mtime, size)` in a few milliseconds before every query; exposes 12 compact CLI commands and 12 stdio JSON-RPC 2.0 MCP tools (`cairn mcp-config` generates ready-to-paste config in one command).
+
+## Key Capabilities (CLI & 12 MCP Tools)
+
+| CLI command | MCP tool | What it answers |
+|---|---|---|
+| `explore "<query>"` | `cairn_explore` | Single-shot line-budgeted context pack (search + exact source + 1-hop graph) |
+| `trace <from> <to>` | `cairn_trace` | Shortest call/include path(s) across files and languages (`--snippets`, `--exact`) |
+| `impact --diff` | `cairn_diff_impact` | Aggregated blast radius of a `git diff`, including deleted/renamed & untracked files |
+| `dead` *(alias `unused`)* | `cairn_dead` | Unused callables, dead-code islands, and unreferenced files (orphan or `--from` mode) |
+| `hotspots` | `cairn_hotspots` | Coupling and size radar (`score`, `fan-in`, `fan-out`, `size`) plus largest files |
+| `find <query>` | `cairn_find` | FTS5 symbol search ranked exact-first with `--lang` and `--kind` filters |
+| `outline <file>` | `cairn_outline` | File symbol outline with IDs, kinds, line ranges, and signatures |
+| `show <file:symbol>` | `cairn_show` | Exact source lines of a single symbol from disk (with optional `--context`) |
+| `callers <symbol>` | `cairn_callers` | Incoming callers (plus Rust `include_*!` links for WGSL files) |
+| `callees <symbol>` | `cairn_callees` | Outgoing calls, uniform reads, imports, and file includes |
+| `impact <symbol>` | `cairn_impact` | Transitive blast radius of changing one symbol, grouped by file |
+| `map` | `cairn_map` | Compact repository overview: languages, top directories, and entry points |
+| `mcp-config` | — | Print ready-to-paste `mcpServers` JSON with absolute paths (does not create/open DB) |
 
 ## Status (v0.8)
 
@@ -43,6 +63,8 @@ Measured on Linux x86-64 (**v0.8.0** release build, median of 5 runs; index size
 | **50 mixed files** *(49 TypeScript, 1 JavaScript — 212 symbols, 1,303 edges)* | **37.1 ms** | **4.0 ms** | **3.3 ms** | **2.2 – 2.6 ms** (`hotspots`: **3.6 ms**) | **3.4 ms** | **23.3 ms** | **0.35 MB** |
 | **293 mixed files** *(284 Python, 9 Rust — 4,079 symbols, 20,485 edges; v0.3.0)* | **539 ms** | **27.1 ms** *(3,231-line file)* | **6.2 ms** | **2.1 – 3.3 ms** (`hotspots`: **16.7 ms**) | — | — | **5.2 MB** |
 
+> *On `cairn` itself (17 Rust files, 23,144 lines, 749 symbols, 6,227 edges): cold scan **158 ms**, `trace --snippets` **8.0 ms**, `impact --diff` **88.5 ms**, `dead --from main` **110 ms**.*
+
 ### Token Efficiency (Context Reduction)
 
 Estimated token footprint (`chars / 4`) on real navigation, path-tracing, diff-review, and dead-code tasks, comparing **reading the involved source files in full** vs. **`cairn` queries** (`trace`, `impact --diff`, and `dead` measured on **v0.8.0**):
@@ -55,7 +77,7 @@ Estimated token footprint (`chars / 4`) on real navigation, path-tracing, diff-r
 | Locate & inspect 1 method + callers in a 3,231-line Python file (`explore`) | 1 file (3,231 lines) | ~37,303 tok | **~172 tok** | **-99.5%** (217×) |
 | Inspect a Python method + 1-hop callers (`explore`) | 3 files (1,300 lines) | ~13,044 tok | **~488 tok** | **-96.3%** (27×) |
 | Trace a 4–5 hop Rust call chain with snippets (`trace main extern_c_ranges --snippets`, 8.0 ms) | 3 files (6,493 lines) | ~56,530 tok | **~604 tok** | **-98.9%** (94×) |
-| Trace Rust → `include_str!` → WGSL chain (`trace clouds.rs:new wrap_cell --snippets`, 40.8 ms) | 2 files (433 lines) | ~4,340 tok | **~237 tok** | **-94.5%** (18×) |
+| Trace Rust → 3 WGSL shader modules (`trace gpu.rs:new painted_incidence --snippets`, 40.1 ms) | 4 files (4,480 lines) | ~48,806 tok | **~417 tok** | **-99.1%** (117×) |
 | Blast radius of a 2-function Rust edit (`impact --diff`, default `--limit 60`, 88.5 ms) | 8 files (12,714 lines) | ~114,491 tok | **~1,052 tok** | **-99.1%** (109×) |
 | Reachability audit on `cairn` (`dead --from src/main.rs:main`, 110 ms) | 17 files (23,144 lines) | ~207,598 tok | **~166 tok** | **-99.9%** (1,254×) |
 | Repo-wide orphan scan on mixed Rust/WGSL/Python repo (`dead --limit 20`, 781 ms) | 313 files (137,021 lines) | ~1,366,314 tok | **~114 tok** | **-99.99%** (12,012×) |
@@ -154,27 +176,36 @@ All query commands automatically refresh changed files before running (pass `--n
 
 ## Tracing Execution Paths
 
-`cairn trace <from> <to>` finds the shortest call/include chains across files and languages (here Rust → `include_str!` → WGSL compute shader):
+`cairn trace <from> <to>` finds the shortest call/include chains across files and languages (here a 7-hop exact trace from Rust → `include_str!("vol.wgsl")` → 3 WGSL shader modules):
 
 ```text
-Trace from clouds.rs:new (4 matches) to wrap_cell (2 matches) (found 1 path(s), max_depth=8):
-Path 1 (4 hops, exact):
-  #4899 | method | proto-artistique/crates/render-core/src/clouds.rs:L23 | CloudNoiseResources::new
-    --[includes_file, L58, exact]-->
-      | include_str!("../shaders/cloud_noise_gen.wgsl").into(),
-  file   | proto-artistique/crates/render-core/shaders/cloud_noise_gen.wgsl
-    --[shader_entry, L117, exact]-->
-      | @compute @workgroup_size(4, 4, 4)
-  #5102 | shader | proto-artistique/crates/render-core/shaders/cloud_noise_gen.wgsl:L117 | gen_detail_32
-    --[calls, L126, exact]-->
-      | let r = worley3_inv_tile(uvw, 4, 409u);
-  #5099 | fn     | proto-artistique/crates/render-core/shaders/cloud_noise_gen.wgsl:L69 | worley3_inv_tile
-    --[calls, L78, exact]-->
-      | let cell = wrap_cell(base_cell + off, period);
-  #5094 | fn     | proto-artistique/crates/render-core/shaders/cloud_noise_gen.wgsl:L7 | wrap_cell
+Trace from src/gpu.rs:new to painted_incidence (found 1 path(s), max_depth=8):
+Path 1 (7 hops, exact):
+  #39530 | method | src/gpu.rs:L213 | Renderer::new
+    --[includes_file, L246, exact]-->
+      | include_str!("vol.wgsl"),
+  file   | src/vol.wgsl
+    --[shader_entry, L668, exact]-->
+      | @fragment fn land_fs(s:GroundPoint)->@location(0) vec4f {
+  #34755 | shader | src/vol.wgsl:L668 | land_fs
+    --[calls, L690, exact]-->
+      | var base=cliff(s.point,normal,s.column,s.sediment,pixel,footprint);
+  #34747 | fn     | src/vol.wgsl:L489 | cliff
+    --[calls, L610, exact]-->
+      | return material5(point,resolved,resolved,albedo,0.,loose,0.,finish,...);
+  #34734 | fn     | src/vol.wgsl:L278 | material5
+    --[calls, L360, exact]-->
+      | return shade_exterior(field,local,lit_normal,v,tangent(normalize(position)),surface,
+  #34979 | fn     | shaders/surface_light.wgsl:L129 | shade_exterior
+    --[calls, L137, exact]-->
+      | let response=surface_response(field,n,v,vertical,surface,incident,...);
+  #34977 | fn     | shaders/surface_light.wgsl:L94 | surface_response
+    --[calls, L109, exact]-->
+      | let incidence = painted_incidence(painted_slope(dot(n,sun),sun.y,surface.sand),spread);
+  #32166 | fn     | shaders/peint.wgsl:L299 | painted_incidence
 ```
 
-Endpoints can be functions, methods, `#id`, `file:symbol`, files, containers (`trace Database escape_like`), or Rust modules (`trace db escape_like`). Pass `--exact` to skip dynamic trait/prototype dispatch and ambiguous homonym fallback, and `--snippets` to inline each calling line.
+Endpoints can be functions, methods, `#id`, `file:symbol`, files, containers (`trace Database escape_like`), or Rust modules (`trace db escape_like`). Pass `--exact` to skip dynamic trait/prototype dispatch and ambiguous homonym fallback, `--max-paths` for multiple alternatives, and `--snippets` to inline each calling line.
 
 ## Reviewing a Diff
 
@@ -201,6 +232,28 @@ Affected callers:
 - `Changed files not analyzed` — `cairn` knows nothing about these changes; **review them by hand**.
 
 Untracked files are included by default, but not with `--staged` or `--base`. Filters, hooks, and external diff commands configured in the repository are never executed (`cairn` refuses to run if more than 256 git filters are configured).
+
+## Detecting Dead Code & Tree-Shaking
+
+`cairn dead` (alias `unused`) is strictly **read-only** and runs in two modes:
+
+1. **Orphan mode** (default) — flags unreachable private/internal functions, mutually recursive dead islands, and unreferenced files while keeping public/exported APIs, framework routes, trait/override impls, FFI/attribute hooks, and callbacks safe.
+2. **Reachability mode** (`--from <entry>`, repeatable) — shakes everything unreachable from your production entry points, including test-only code.
+
+```text
+$ cairn --repo . dead --from src/main.rs:main
+Dead code (reachability from main):
+  #4249 | medium | method | src/db.rs:L613-L629 (17L) | Database::replace_file_data [exported]
+  #4269 | medium | method | src/db.rs:L1044-L1060 (17L) | Database::outgoing_includes_for_file [exported]
+  #4250 | medium | method | src/db.rs:L631-L639 (9L) | Database::remove_file [exported]
+  #4251 | medium | method | src/db.rs:L641-L649 (9L) | Database::resolve_edges [exported]
+  #4247 | medium | method | src/db.rs:L456-L463 (8L) | Database::set_meta [exported]
+  #4241 | medium | method | src/db.rs:L234-L240 (7L) | Database::open_in_memory [exported]
+
+Summary: 6 unused symbol(s) (0 high, 6 medium), 0 unreachable file(s)
+```
+
+In orphan mode, `high` marks unreferenced non-exported callables (with `[island: N syms]` for dead cycles), `medium` marks unused exported symbols (shown with `--include-exported` or in `--from` mode), and `--lang` filters results by language.
 
 ## Automatic Index Updates
 
