@@ -68,6 +68,7 @@ pub struct CompactEdge {
     pub dst_file_id: Option<i64>,
     pub dst_name: String,
     pub kind: EdgeKind,
+    pub line: u32,
     pub confidence: Confidence,
 }
 
@@ -83,7 +84,8 @@ pub struct PendingFileUpdate {
 }
 
 /// Returns the default per-repository SQLite index path outside the repository:
-/// `$XDG_CACHE_HOME/cairn/<hash32>.db` (or `~/.cache/cairn/<hash32>.db`).
+/// `$XDG_CACHE_HOME/cairn/<hash32>.db` (or `~/.cache/cairn/<hash32>.db`, or
+/// `%LOCALAPPDATA%\cairn\<hash32>.db` on Windows).
 /// Canonicalizes the base env directory so OS symlinks like `/home -> var/home`
 /// or macOS `/var -> /private/var` work while still keeping strict symlink checks
 /// on `cairn/` and the database file itself.
@@ -94,19 +96,42 @@ pub fn default_db_path(repo_root: &Path) -> Result<PathBuf> {
 }
 
 fn resolve_cache_dir() -> Result<PathBuf> {
-    let base = if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
-        && !xdg.is_empty()
-    {
-        PathBuf::from(xdg)
-    } else if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        PathBuf::from(home).join(".cache")
-    } else {
-        bail!("neither XDG_CACHE_HOME nor HOME is set; pass --db explicitly");
-    };
-
+    let base = resolve_cache_base_from_vars(
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )?;
     cache_dir_from_base(&base)
+}
+
+fn resolve_cache_base_from_vars(
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    local_appdata: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    if let Some(v) = xdg
+        && !v.is_empty()
+    {
+        Ok(PathBuf::from(v))
+    } else if let Some(v) = home
+        && !v.is_empty()
+    {
+        Ok(PathBuf::from(v).join(".cache"))
+    } else if let Some(v) = local_appdata
+        && !v.is_empty()
+    {
+        Ok(PathBuf::from(v))
+    } else if let Some(v) = userprofile
+        && !v.is_empty()
+    {
+        Ok(PathBuf::from(v).join(".cache"))
+    } else {
+        bail!(
+            "none of XDG_CACHE_HOME, HOME, LOCALAPPDATA, or USERPROFILE is set; pass --db explicitly"
+        )
+    }
 }
 
 fn cache_dir_from_base(base: &Path) -> Result<PathBuf> {
@@ -1148,15 +1173,21 @@ impl Database {
             .map_err(Into::into)
     }
 
+    /// Read transaction giving several queries one consistent view of the index while another
+    /// process rescans. Released on drop.
+    pub fn read_snapshot(&self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(self.conn.unchecked_transaction()?)
+    }
+
     pub fn all_edges_compact(&self) -> Result<Vec<CompactEdge>> {
         let mut stmt = self.conn.prepare(
-            "SELECT src_file_id, src_symbol_id, dst_symbol_id, dst_file_id, dst_name, kind, confidence
+            "SELECT src_file_id, src_symbol_id, dst_symbol_id, dst_file_id, dst_name, kind, line, confidence
              FROM edges
              ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let kind_str: String = row.get(5)?;
-            let conf_str: String = row.get(6)?;
+            let conf_str: String = row.get(7)?;
             Ok(CompactEdge {
                 src_file_id: row.get(0)?,
                 src_symbol_id: row.get(1)?,
@@ -1164,6 +1195,7 @@ impl Database {
                 dst_file_id: row.get(3)?,
                 dst_name: row.get(4)?,
                 kind: EdgeKind::from_str_db(&kind_str),
+                line: row.get(6)?,
                 confidence: Confidence::from_str_db(&conf_str),
             })
         })?;
@@ -4048,5 +4080,32 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_dir_falls_back_to_localappdata_and_userprofile() {
+        use std::ffi::OsStr;
+        let xdg = Some(OsStr::new("/xdg"));
+        let home = Some(OsStr::new("/home/u"));
+        let local = Some(OsStr::new("/localappdata"));
+        let profile = Some(OsStr::new("/userprofile"));
+
+        assert_eq!(
+            resolve_cache_base_from_vars(xdg, home, local, profile).unwrap(),
+            PathBuf::from("/xdg")
+        );
+        assert_eq!(
+            resolve_cache_base_from_vars(Some(OsStr::new("")), home, local, profile).unwrap(),
+            PathBuf::from("/home/u").join(".cache")
+        );
+        assert_eq!(
+            resolve_cache_base_from_vars(None, None, local, profile).unwrap(),
+            PathBuf::from("/localappdata")
+        );
+        assert_eq!(
+            resolve_cache_base_from_vars(None, None, Some(OsStr::new("")), profile).unwrap(),
+            PathBuf::from("/userprofile").join(".cache")
+        );
+        assert!(resolve_cache_base_from_vars(None, None, None, None).is_err());
     }
 }

@@ -1,0 +1,186 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate tag matches Cargo.toml version
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: tag '$TAG_NAME' does not match vX.Y.Z or vX.Y.Z-prerelease" >&2
+            exit 1
+          fi
+          CARGO_VER="$(python3 - <<'EOF'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              print(tomllib.load(f)["package"]["version"])
+          EOF
+          )"
+          if [[ -z "$CARGO_VER" || "v$CARGO_VER" != "$TAG_NAME" ]]; then
+            echo "Error: tag '$TAG_NAME' does not match Cargo.toml version 'v$CARGO_VER'" >&2
+            exit 1
+          fi
+          echo "Verified tag $TAG_NAME matches Cargo.toml version $CARGO_VER"
+
+  build:
+    needs: verify-tag
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            archive: tar.gz
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            archive: tar.gz
+            musl: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            musl: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Install musl-tools
+        if: matrix.musl == true
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build release binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Build release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target $env:TARGET
+
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          STAGE="cairn-${TAG_NAME}-${TARGET}"
+          mkdir -p "$STAGE"
+          cp "target/${TARGET}/release/cairn" LICENSE README.md "$STAGE/"
+          chmod +x "$STAGE/cairn"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "cairn-$($env:TAG_NAME)-$($env:TARGET)"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\$($env:TARGET)\release\cairn.exe" -Destination $stage
+          Copy-Item "LICENSE" -Destination $stage
+          Copy-Item "README.md" -Destination $stage
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cairn-${{ matrix.target }}
+          path: cairn-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+          path: dist
+
+      - name: Verify archives, generate checksums, and publish release
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(dist/cairn-*)
+          if [[ "${#archives[@]}" -ne 7 ]]; then
+            echo "Error: expected exactly 7 release archives in dist/, found ${#archives[@]}" >&2
+            printf '  %s\n' "${archives[@]}" >&2
+            exit 1
+          fi
+          for path in "${archives[@]}"; do
+            fname="$(basename "$path")"
+            if [[ ! "$fname" =~ ^cairn-v[0-9A-Za-z._-]+-(x86_64|aarch64)-[a-z0-9_-]+\.(tar\.gz|zip)$ ]]; then
+              echo "Error: unexpected archive filename '$fname'" >&2
+              exit 1
+            fi
+          done
+          (cd dist && sha256sum cairn-* > SHA256SUMS.txt)
+          release_flags=(--verify-tag --generate-notes)
+          if [[ "$TAG_NAME" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$TAG_NAME" dist/cairn-* dist/SHA256SUMS.txt "${release_flags[@]}"

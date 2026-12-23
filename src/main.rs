@@ -6,9 +6,11 @@ use clap::{Parser, Subcommand};
 use cairn::db::{Database, default_db_path};
 use cairn::git::DiffScope;
 use cairn::mcp;
+use cairn::mcp_config::{McpConfigOptions, render_mcp_config};
 use cairn::model::{HotspotSort, Language, SymbolKind};
 use cairn::query;
 use cairn::scanner;
+use cairn::trace::TraceOptions;
 
 #[derive(Parser)]
 #[command(name = "cairn", version, about = "Lightweight SQLite code-graph and symbol index")]
@@ -131,12 +133,52 @@ enum Command {
         #[arg(long, default_value_t = 40)]
         limit: usize,
     },
+    /// Trace shortest call/include path(s) between two symbols or files
+    #[command(visible_alias = "path")]
+    Trace {
+        /// Starting symbol (#id, qualified name, name, file:name, or file path)
+        from: String,
+        /// Target symbol (#id, qualified name, name, file:name, or file path)
+        to: String,
+        /// Maximum path length in hops (1..=15)
+        #[arg(long = "max-depth", visible_alias = "depth", default_value_t = 8)]
+        max_depth: usize,
+        /// Maximum number of distinct paths to return (1..=10)
+        #[arg(long = "max-paths", visible_alias = "limit", default_value_t = 3)]
+        max_paths: usize,
+        /// Include the calling source line snippet at each hop
+        #[arg(long)]
+        snippets: bool,
+        /// Follow only exact/local edges (skip dynamic trait/prototype and ambiguous homonym fallback)
+        #[arg(long)]
+        exact: bool,
+    },
     /// Run MCP JSON-RPC 2.0 server over stdio
     Mcp,
+    /// Print ready-to-paste mcpServers JSON config for this repository (does not create/open DB)
+    McpConfig {
+        /// Server key name inside mcpServers JSON
+        #[arg(long, default_value = "cairn")]
+        name: String,
+        /// Override cairn executable command/path in generated JSON
+        #[arg(long)]
+        bin: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Command::McpConfig { ref name, ref bin } = cli.command {
+        let opts = McpConfigOptions {
+            repo: &cli.repo,
+            db: cli.db.as_deref(),
+            no_refresh: cli.no_refresh,
+            server_name: name,
+            bin_override: bin.as_deref(),
+        };
+        println!("{}", render_mcp_config(&opts)?);
+        return Ok(());
+    }
     if !cli.repo.is_dir() {
         bail!(
             "repository path does not exist or is not a directory: {}",
@@ -294,9 +336,35 @@ fn main() -> Result<()> {
                 query::cmd_dead(&db, &repo_root, &from, lang_filter, include_exported, limit)?
             );
         }
+        Command::Trace {
+            from,
+            to,
+            max_depth,
+            max_paths,
+            snippets,
+            exact,
+        } => {
+            maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
+            println!(
+                "{}",
+                query::cmd_trace(
+                    &db,
+                    &repo_root,
+                    &from,
+                    &to,
+                    TraceOptions {
+                        max_depth,
+                        max_paths,
+                        snippets,
+                        exact_only: exact,
+                    },
+                )?
+            );
+        }
         Command::Mcp => {
             mcp::run_mcp_server(&repo_root, &mut db, !cli.no_refresh)?;
         }
+        Command::McpConfig { .. } => unreachable!("handled before opening database"),
     }
 
     Ok(())

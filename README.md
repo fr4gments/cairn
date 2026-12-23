@@ -2,14 +2,14 @@
 
 Lightweight SQLite code-graph and symbol index for AI coding agents (**CLI + MCP**).
 
-Instead of burning thousands of tokens reading entire 1,000+ line source files just to locate a function or trace callers, `cairn` indexes a repository into a local SQLite database stored **outside** the repository (`$XDG_CACHE_HOME/cairn/<hash>.db`, fallback `~/.cache/cairn/<hash>.db`, mode `0600`) using **tree-sitter + FTS5 + a call/include graph**, and serves compact, token-efficient answers to agents and developers.
+Instead of burning thousands of tokens reading entire 1,000+ line source files just to locate a function or trace callers, `cairn` indexes a repository into a local SQLite database stored **outside** the repository (`$XDG_CACHE_HOME/cairn/<hash>.db`, fallback `~/.cache/cairn/<hash>.db` on Unix or `%LOCALAPPDATA%\cairn\<hash>.db` on Windows, mode `0600`) using **tree-sitter + FTS5 + a call/include graph**, and serves compact, token-efficient answers to agents and developers.
 
 - **Single fast Rust binary** — no daemons, no LSP servers, no Python/Node runtime required.
 - **Incremental auto-refresh** — checks `(mtime, size)` in a few milliseconds before each query so the index never goes stale.
 - **Cross-file Rust ↔ WGSL linking** — resolves `include_str!`, `include_bytes!`, `include!` (including nested calls inside `concat!(...)`) and links WGSL calls across concatenated shader modules.
 - **Dual interface** — compact plain-text CLI and stdio JSON-RPC 2.0 **MCP server** sharing the same query engine.
 
-## Status (v0.7)
+## Status (v0.8)
 
 Supported languages:
 - **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting, `f::<T>()` turbofish calls, and `module::fn()`, `crate::`, `super::`, `self::` paths), `use` imports, and `include_*!` links.
@@ -32,7 +32,7 @@ Known limitations:
 
 ## Benchmarks
 
-Single native release binary: **16.4 MB** *(15.6 MiB)* (6 bundled tree-sitter grammars: Rust, WGSL, Python, C++, JavaScript, TypeScript/TSX — 11 MCP tools, no runtime, no background daemon).
+Single native release binary: **16.4 MB** *(15.6 MiB)* (6 bundled tree-sitter grammars: Rust, WGSL, Python, C++, JavaScript, TypeScript/TSX — 12 MCP tools, no runtime, no background daemon).
 
 Measured on Linux x86-64 (**v0.7.0** release build, median of 5 runs; index sizes in decimal MB; 293-file Python/Rust row originally measured on v0.3.0):
 
@@ -62,12 +62,40 @@ Estimated token footprint (`chars / 4`) on real navigation, diff-review, and dea
 
 ## Install
 
+### 1. Prebuilt binaries (GitHub Releases)
+
+Download prebuilt archives from [GitHub Releases](https://github.com/fr4gments/cairn/releases/latest):
+- **Linux**: `.tar.gz` for `x86_64` and `aarch64` — `-gnu` builds are fastest (require glibc ≥ 2.39, e.g. Ubuntu 24.04+); static `-musl` builds run on any Linux distribution (Debian 11/12, Ubuntu 20.04/22.04, Alpine) with ~60% slower cold scans due to musl's allocator.
+- **macOS**: `.tar.gz` for `arm64` and `x86_64`
+- **Windows**: `.zip` for `x86_64`
+- **Checksums**: verify downloads against `SHA256SUMS.txt` attached to each release.
+
+Example (Linux/macOS, `v0.8.0`):
+
 ```bash
-cargo build --release
+TAG="v0.8.0"
+TARGET="x86_64-unknown-linux-musl" # or x86_64-unknown-linux-gnu, aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
+curl -fsSLO "https://github.com/fr4gments/cairn/releases/download/${TAG}/cairn-${TAG}-${TARGET}.tar.gz"
+curl -fsSLO "https://github.com/fr4gments/cairn/releases/download/${TAG}/SHA256SUMS.txt"
+# On macOS, replace sha256sum with: shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt && \
+  tar -xzf "cairn-${TAG}-${TARGET}.tar.gz" --strip-components=1 -C ~/.local/bin "cairn-${TAG}-${TARGET}/cairn"
+```
+
+### 2. Cargo from Git
+
+```bash
+cargo install --git https://github.com/fr4gments/cairn --locked
+```
+
+### 3. Build from source
+
+```bash
+cargo build --release --locked
 cp target/release/cairn ~/.local/bin/cairn
 ```
 
-> The index is stored outside the repository in `$XDG_CACHE_HOME/cairn/<hash>.db` (mode `0600`), so no `.gitignore` changes are needed and untrusted cloned repositories cannot plant or tamper with the database.
+> The index is stored outside the repository in `$XDG_CACHE_HOME/cairn/<hash>.db` (fallback `~/.cache/cairn/<hash>.db` on Unix or `%LOCALAPPDATA%\cairn\<hash>.db` on Windows, mode `0600`), so no `.gitignore` changes are needed and untrusted cloned repositories cannot plant or tamper with the database.
 
 ## CLI Quickstart
 
@@ -93,6 +121,11 @@ cairn --repo /path/to/repo callers mineral_air
 
 # Trace outgoing calls/references
 cairn --repo /path/to/repo callees cliff
+
+# Trace shortest call/include path(s) between two symbols or files
+cairn --repo /path/to/repo trace main painted_incidence
+cairn --repo /path/to/repo trace main painted_incidence --snippets
+cairn --repo /path/to/repo trace main painted_incidence --max-paths 3 --exact
 
 # Transitive blast radius grouped by file
 cairn --repo /path/to/repo impact painted_incidence
@@ -159,7 +192,16 @@ Before executing a query, `cairn` compares each file's `(mtime, size)` against i
 
 ## MCP Server Setup
 
-Run `cairn` as a stdio MCP server exposing 11 tools (`cairn_map`, `cairn_outline`, `cairn_find`, `cairn_show`, `cairn_callers`, `cairn_callees`, `cairn_impact`, `cairn_diff_impact`, `cairn_hotspots`, `cairn_explore`, `cairn_dead`):
+Run `cairn` as a stdio MCP server exposing 12 tools (`cairn_map`, `cairn_outline`, `cairn_find`, `cairn_show`, `cairn_callers`, `cairn_callees`, `cairn_impact`, `cairn_diff_impact`, `cairn_hotspots`, `cairn_explore`, `cairn_dead`, `cairn_trace`).
+
+Generate a ready-to-paste `mcpServers` JSON snippet for any repository (does not create or open the SQLite database):
+
+```bash
+cairn --repo /path/to/your/repo mcp-config
+cairn --repo /path/to/your/repo mcp-config --name cairn-myproject --bin /path/to/cairn
+```
+
+Example output:
 
 ```json
 {
@@ -181,6 +223,7 @@ Before reading large `.rs`, `.wgsl`, `.py`, `.cpp`/`.hpp`, `.js`/`.jsx`, or `.ts
 - `cairn find <query>` / `cairn outline <file>`
 - `cairn show <file:symbol>` (reads only the symbol's exact lines; prefer `file:symbol` over `#id`)
 - `cairn callers <symbol>` / `cairn callees <symbol>` / `cairn impact <symbol>`
+- `cairn trace <from> <to> [--snippets] [--exact]` (shortest call/include path(s) between two symbols or files)
 - `cairn impact --diff [--staged | --base <ref>]` (aggregated blast radius of modified symbols from `git diff`)
 - `cairn hotspots [--by score|fan-in|fan-out|size]` (coupling and size radar)
 - `cairn dead [--include-exported | --from <entry>]` (unused symbols, dead-code islands, unreferenced files)
@@ -206,8 +249,10 @@ Before reading large `.rs`, `.wgsl`, `.py`, `.cpp`/`.hpp`, `.js`/`.jsx`, or `.ts
 - `src/scanner.rs` — `.gitignore`-aware incremental scanner (`ignore` crate).
 - `src/git.rs` — hardened `git diff` runner and unified-diff hunk parser.
 - `src/dead.rs` — unused symbol, dead-code island, and unreferenced file detector (orphan and `--from` reachability modes).
+- `src/trace.rs` — shortest call/include path finder between two symbols or files.
 - `src/query.rs` — target resolver and compact plain-text formatters.
 - `src/mcp.rs` — newline-delimited JSON-RPC 2.0 MCP server over stdio.
+- `src/mcp_config.rs` — ready-to-paste `mcpServers` JSON configuration generator.
 - `src/main.rs` — `clap` CLI entrypoint.
 
 ## License

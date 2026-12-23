@@ -94,7 +94,7 @@ fn split_file_and_symbol(target: &str) -> Option<(&str, &str)> {
 
 /// Returns true for ASCII control chars and Unicode bidi override/isolate chars
 /// (Trojan Source) that should be escaped in output.
-fn is_unsafe_char(c: char) -> bool {
+pub(crate) fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
@@ -133,7 +133,7 @@ pub(crate) fn sanitize_inline(s: &str) -> String {
 }
 
 /// Escapes control and bidi characters in source code lines while keeping literal tabs.
-fn sanitize_code_line(s: &str) -> String {
+pub(crate) fn sanitize_code_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if c == '\t' {
@@ -156,7 +156,7 @@ const EXPLORE_MAX_LINE_CHARS: usize = 300;
 const EXPLORE_MAX_LABEL_CHARS: usize = 200;
 const EXPLORE_MAX_TOTAL_BYTES: usize = 64 * 1024;
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut chars = s.char_indices();
     if let Some((byte_idx, _)) = chars.nth(max_chars) {
         let remaining = chars.count() + 1;
@@ -1957,6 +1957,16 @@ pub fn cmd_dead(
     limit: usize,
 ) -> Result<String> {
     crate::dead::cmd_dead(db, repo_root, from, lang, include_exported, limit)
+}
+
+pub fn cmd_trace(
+    db: &Database,
+    repo_root: &Path,
+    from: &str,
+    to: &str,
+    opts: crate::trace::TraceOptions,
+) -> Result<String> {
+    crate::trace::cmd_trace(db, repo_root, from, to, opts)
 }
 
 #[cfg(test)]

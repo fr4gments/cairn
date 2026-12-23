@@ -3,6 +3,8 @@ pub mod dead;
 pub mod extract;
 pub mod git;
 pub mod mcp;
+pub mod mcp_config;
 pub mod model;
 pub mod query;
 pub mod scanner;
+pub mod trace;

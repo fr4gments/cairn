@@ -755,6 +755,8 @@ pub fn cmd_dead(
     limit: usize,
 ) -> Result<String> {
     let limit = limit.clamp(1, 500);
+    // Held until the end: `--from` entries are resolved later and must match these ids.
+    let _snapshot = db.read_snapshot()?;
     let files_map = db.get_all_files()?;
     let symbols = db.all_symbols()?;
     let edges = db.all_edges_compact()?;

@@ -169,6 +169,7 @@ fn is_known_tool(name: &str) -> bool {
             | "cairn_hotspots"
             | "cairn_explore"
             | "cairn_dead"
+            | "cairn_trace"
     )
 }
 
@@ -337,6 +338,46 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
                 .clamp(1, 500) as usize;
             query::cmd_dead(db, repo_root, &from, lang, include_exported, limit)
         }
+        "cairn_trace" => {
+            let from = req_str(args, "from")?;
+            let to = req_str(args, "to")?;
+            let max_depth = match args.get("max_depth") {
+                None | Some(Value::Null) => 8,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("'max_depth' must be a non-negative integer"))?
+                    .clamp(1, 15) as usize,
+            };
+            let max_paths = match args.get("max_paths") {
+                None | Some(Value::Null) => 3,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("'max_paths' must be a non-negative integer"))?
+                    .clamp(1, 10) as usize,
+            };
+            let snippets = match args.get("snippets") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => anyhow::bail!("'snippets' must be a boolean"),
+            };
+            let exact = match args.get("exact") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => anyhow::bail!("'exact' must be a boolean"),
+            };
+            query::cmd_trace(
+                db,
+                repo_root,
+                from,
+                to,
+                crate::trace::TraceOptions {
+                    max_depth,
+                    max_paths,
+                    snippets,
+                    exact_only: exact,
+                },
+            )
+        }
         other => anyhow::bail!("unknown tool: {other}"),
     }
 }
@@ -492,6 +533,22 @@ fn tool_definitions() -> Value {
                     "limit": { "type": "integer", "description": "Max symbols to emit (default 40, max 500)." }
                 }
             }
+        },
+        {
+            "name": "cairn_trace",
+            "description": "Trace shortest call/include path(s) between two symbols or files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string", "description": "Starting symbol (#id, qualified name, name, file:name, or file path)." },
+                    "to": { "type": "string", "description": "Target symbol (#id, qualified name, name, file:name, or file path)." },
+                    "max_depth": { "type": "integer", "description": "Maximum path length in hops 1..=15 (default 8)." },
+                    "max_paths": { "type": "integer", "description": "Maximum number of distinct paths to return 1..=10 (default 3)." },
+                    "snippets": { "type": "boolean", "description": "Include the calling source line snippet at each hop (default false)." },
+                    "exact": { "type": "boolean", "description": "Follow only exact/local edges, skipping dynamic and ambiguous fallback edges (default false)." }
+                },
+                "required": ["from", "to"]
+            }
         }
     ])
 }
@@ -559,7 +616,7 @@ mod tests {
         )
         .unwrap();
         let list_val: Value = serde_json::from_str(&list_resp).unwrap();
-        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 12);
         assert!(
             list_val["result"]["tools"]
                 .as_array()
@@ -573,6 +630,13 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|t| t["name"] == "cairn_dead")
+        );
+        assert!(
+            list_val["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "cairn_trace")
         );
 
         let bad_diff_combo = handle_json_rpc_line(
@@ -736,6 +800,59 @@ mod tests {
             "{bad_dead_text}"
         );
         let _ = std::fs::remove_dir_all(&dead_dir);
+
+        let trace_dir = std::env::temp_dir().join(format!("cairn-mcp-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&trace_dir);
+        std::fs::create_dir_all(trace_dir.join("src")).unwrap();
+        std::fs::write(
+            trace_dir.join("src/lib.rs"),
+            "fn entry() {\n    leaf();\n}\nfn leaf() {}\n",
+        )
+        .unwrap();
+        let mut trace_db = Database::open_in_memory().unwrap();
+        let trace_resp = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"cairn_trace","arguments":{"from":"entry","to":"leaf","snippets":true}}}"#,
+            &trace_dir,
+            &mut trace_db,
+            true,
+        )
+        .unwrap();
+        let trace_val: Value = serde_json::from_str(&trace_resp).unwrap();
+        assert_ne!(trace_val["result"]["isError"], true, "{trace_val}");
+        let trace_text = trace_val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            trace_text.contains("entry") && trace_text.contains("leaf"),
+            "{trace_text}"
+        );
+
+        for (args, expected) in [
+            (
+                r#"{"from":"entry","to":"leaf","max_depth":"8"}"#,
+                "'max_depth' must be a non-negative integer",
+            ),
+            (
+                r#"{"from":"entry","to":"leaf","max_paths":-1}"#,
+                "'max_paths' must be a non-negative integer",
+            ),
+            (
+                r#"{"from":"entry","to":"leaf","snippets":"yes"}"#,
+                "'snippets' must be a boolean",
+            ),
+            (
+                r#"{"from":"entry","to":"leaf","exact":1}"#,
+                "'exact' must be a boolean",
+            ),
+        ] {
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{{"name":"cairn_trace","arguments":{args}}}}}"#
+            );
+            let resp = handle_json_rpc_line(&req, &trace_dir, &mut trace_db, false).unwrap();
+            let val: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(val["result"]["isError"], true, "{args}");
+            let text = val["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(expected), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&trace_dir);
     }
 
     #[test]
