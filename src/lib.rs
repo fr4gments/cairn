@@ -1,4 +1,5 @@
 pub mod db;
+pub mod dead;
 pub mod extract;
 pub mod git;
 pub mod mcp;

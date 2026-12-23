@@ -168,6 +168,7 @@ fn is_known_tool(name: &str) -> bool {
             | "cairn_diff_impact"
             | "cairn_hotspots"
             | "cairn_explore"
+            | "cairn_dead"
     )
 }
 
@@ -292,6 +293,49 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
                 .unwrap_or(140)
                 .clamp(20, 500) as usize;
             query::cmd_explore(db, repo_root, q, lang, max_symbols, max_lines)
+        }
+        "cairn_dead" => {
+            let from = match args.get("from") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::String(s)) => {
+                    if s.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![s.clone()]
+                    }
+                }
+                Some(Value::Array(arr)) => {
+                    let mut entries = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .ok_or_else(|| anyhow::anyhow!("each 'from' entry must be a string"))?;
+                        if !s.trim().is_empty() {
+                            entries.push(s.to_string());
+                        }
+                    }
+                    entries
+                }
+                Some(_) => anyhow::bail!("'from' must be a string or array of strings"),
+            };
+            let lang = match args.get("lang") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(Language::from_str_loose(s).ok_or_else(|| {
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
+                })?),
+                Some(_) => anyhow::bail!("'lang' must be a string"),
+            };
+            let include_exported = match args.get("include_exported") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => anyhow::bail!("'include_exported' must be a boolean"),
+            };
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(40)
+                .clamp(1, 500) as usize;
+            query::cmd_dead(db, repo_root, &from, lang, include_exported, limit)
         }
         other => anyhow::bail!("unknown tool: {other}"),
     }
@@ -429,6 +473,25 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["query"]
             }
+        },
+        {
+            "name": "cairn_dead",
+            "description": "Detect unused callable symbols, dead-code islands, and unreferenced files (read-only). Uses orphan mode by default or reachability tree-shaking when 'from' entries are provided.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": {
+                        "description": "Optional entry symbol(s) or file(s) for reachability mode (string or array of strings).",
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    },
+                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python, cpp, javascript, typescript)." },
+                    "include_exported": { "type": "boolean", "description": "Include public/exported symbols with 0 internal references (default false)." },
+                    "limit": { "type": "integer", "description": "Max symbols to emit (default 40, max 500)." }
+                }
+            }
         }
     ])
 }
@@ -496,13 +559,20 @@ mod tests {
         )
         .unwrap();
         let list_val: Value = serde_json::from_str(&list_resp).unwrap();
-        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 11);
         assert!(
             list_val["result"]["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|t| t["name"] == "cairn_diff_impact")
+        );
+        assert!(
+            list_val["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "cairn_dead")
         );
 
         let bad_diff_combo = handle_json_rpc_line(
@@ -633,6 +703,39 @@ mod tests {
         assert!(explore_text.contains("fn alpha()"));
         assert!(explore_text.lines().count() <= 30);
         let _ = std::fs::remove_dir_all(&explore_dir);
+
+        let dead_dir = std::env::temp_dir().join(format!("cairn-mcp-dead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dead_dir);
+        std::fs::create_dir_all(dead_dir.join("src")).unwrap();
+        std::fs::write(dead_dir.join("src/lib.rs"), "fn unused_helper() {}\n").unwrap();
+        let mut dead_db = Database::open_in_memory().unwrap();
+        let dead_resp = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"cairn_dead","arguments":{}}}"#,
+            &dead_dir,
+            &mut dead_db,
+            true,
+        )
+        .unwrap();
+        let dead_val: Value = serde_json::from_str(&dead_resp).unwrap();
+        assert_ne!(dead_val["result"]["isError"], true);
+        let dead_text = dead_val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(dead_text.contains("unused_helper"), "{dead_text}");
+
+        let bad_dead_resp = handle_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"cairn_dead","arguments":{"include_exported":"yes"}}}"#,
+            &dead_dir,
+            &mut dead_db,
+            false,
+        )
+        .unwrap();
+        let bad_dead_val: Value = serde_json::from_str(&bad_dead_resp).unwrap();
+        assert_eq!(bad_dead_val["result"]["isError"], true);
+        let bad_dead_text = bad_dead_val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            bad_dead_text.contains("'include_exported' must be a boolean"),
+            "{bad_dead_text}"
+        );
+        let _ = std::fs::remove_dir_all(&dead_dir);
     }
 
     #[test]

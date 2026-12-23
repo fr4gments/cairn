@@ -10,8 +10,8 @@ use crate::model::{
     HotspotSort, Language, SymbolKind, SymbolRecord,
 };
 
-const SCHEMA_VERSION: &str = "7";
-const SCHEMA_VERSION_NUM: u32 = 7;
+const SCHEMA_VERSION: &str = "8";
+const SCHEMA_VERSION_NUM: u32 = 8;
 
 /// Incoming edges of a symbol. The unary `+` keeps SQLite off the low-selectivity `kind` and
 /// `dst_symbol_id IS NULL` indexes: without it, each lookup reads most of the edges table
@@ -58,6 +58,18 @@ const REMOVED_SYMBOL_EDGES_SQL: &str = "SELECT e.id, sf.path, e.src_symbol_id, s
 
 /// Deepest `super::super::...` chain resolved to a module file.
 const MAX_SUPER_LEVELS: usize = 4;
+
+/// A compact edge representation for whole-repo graph algorithms (e.g. dead-code analysis).
+#[derive(Debug, Clone)]
+pub struct CompactEdge {
+    pub src_file_id: i64,
+    pub src_symbol_id: Option<i64>,
+    pub dst_symbol_id: Option<i64>,
+    pub dst_file_id: Option<i64>,
+    pub dst_name: String,
+    pub kind: EdgeKind,
+    pub confidence: Confidence,
+}
 
 /// A parsed file ready to be applied inside a single atomic scan transaction.
 #[derive(Debug, Clone)]
@@ -264,9 +276,10 @@ impl Database {
                 );
             }
         }
-        if has_files && matches!(current_version.as_deref(), Some("5") | Some("6")) {
-            // v5/v6 -> v7: link Rust `module::fn` calls now, and force Rust files to re-extract
-            // on the next refresh so `std::` and inline-module calls get their precise paths.
+        if has_files && matches!(current_version.as_deref(), Some("5") | Some("6") | Some("7")) {
+            // v5/v6/v7 -> v8: link Rust `module::fn` calls now, and force Rust files to re-extract
+            // on the next refresh so `std::`, inline-module, and turbofish (`f::<T>()`) calls get
+            // their precise paths.
             tx.execute("UPDATE files SET mtime_ns = -1 WHERE language = 'rust'", [])?;
             resolve_edges_in_tx(&tx)?;
             tx.execute(
@@ -1121,6 +1134,42 @@ impl Database {
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
+
+    pub fn all_symbols(&self) -> Result<Vec<SymbolRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.file_id, f.path, f.language, s.parent_id, s.kind, s.name,
+                    s.qualified_name, s.signature, s.doc, s.start_line, s.end_line, s.is_declaration
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id
+             ORDER BY f.path ASC, s.start_line ASC, s.id ASC",
+        )?;
+        let rows = stmt.query_map([], map_symbol_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn all_edges_compact(&self) -> Result<Vec<CompactEdge>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT src_file_id, src_symbol_id, dst_symbol_id, dst_file_id, dst_name, kind, confidence
+             FROM edges
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let kind_str: String = row.get(5)?;
+            let conf_str: String = row.get(6)?;
+            Ok(CompactEdge {
+                src_file_id: row.get(0)?,
+                src_symbol_id: row.get(1)?,
+                dst_symbol_id: row.get(2)?,
+                dst_file_id: row.get(3)?,
+                dst_name: row.get(4)?,
+                kind: EdgeKind::from_str_db(&kind_str),
+                confidence: Confidence::from_str_db(&conf_str),
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
 }
 
 fn current_schema_version(conn: &Connection) -> Result<Option<String>> {
@@ -1883,7 +1932,7 @@ fn resolve_relative_path_checked(src_file_path: &str, relative: &str) -> Option<
     Some(stack.join("/"))
 }
 
-fn languages_compatible(src_lang: &str, dst_lang: &str) -> bool {
+pub(crate) fn languages_compatible(src_lang: &str, dst_lang: &str) -> bool {
     src_lang == dst_lang
         || matches!(
             (src_lang, dst_lang),
@@ -3253,7 +3302,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "7");
+        assert_eq!(ver, "8");
 
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
@@ -3298,7 +3347,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "7");
+        assert_eq!(ver, "8");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3336,9 +3385,51 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "7");
+        assert_eq!(ver, "8");
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrating_v7_to_v8_marks_only_rust_files_for_reindex() {
+        let dir = std::env::temp_dir().join(format!("cairn-mig-v7-v8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("v7.db");
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO files(id, path, language, mtime_ns, size_bytes, line_count)
+                     VALUES (1, 'src/lib.rs', 'rust', 123, 10, 1),
+                            (2, 'src/app.ts', 'typescript', 456, 20, 2)",
+                    [],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE meta SET value = '7' WHERE key = 'schema_version'",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        let ver: String = db
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, "8");
+        let files = db.get_all_files().unwrap();
+        assert_eq!(files["src/lib.rs"].mtime_ns, -1);
+        assert_eq!(files["src/app.ts"].mtime_ns, 456);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3374,7 +3465,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "7");
+        assert_eq!(ver, "8");
     }
 
     #[test]

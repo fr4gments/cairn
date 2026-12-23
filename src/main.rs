@@ -116,6 +116,21 @@ enum Command {
         #[arg(long, default_value_t = 140)]
         max_lines: usize,
     },
+    /// Detect unused callable symbols, dead-code islands, and unreferenced files
+    #[command(visible_alias = "unused")]
+    Dead {
+        /// Entry symbol(s) or file(s) for reachability tree-shaking (repeatable: --from main)
+        #[arg(long = "from")]
+        from: Vec<String>,
+        /// Filter output by language (rust, wgsl, python, cpp, js, or ts)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Include public/exported symbols with 0 internal references
+        #[arg(long)]
+        include_exported: bool,
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+    },
     /// Run MCP JSON-RPC 2.0 server over stdio
     Mcp,
 }
@@ -259,6 +274,24 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 query::cmd_explore(&db, &repo_root, &q, lang_filter, max_symbols, max_lines)?
+            );
+        }
+        Command::Dead {
+            from,
+            lang,
+            include_exported,
+            limit,
+        } => {
+            maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
+            let lang_filter = match lang {
+                Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
+                })?),
+                None => None,
+            };
+            println!(
+                "{}",
+                query::cmd_dead(&db, &repo_root, &from, lang_filter, include_exported, limit)?
             );
         }
         Command::Mcp => {

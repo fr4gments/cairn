@@ -111,7 +111,7 @@ fn is_unsafe_char(c: char) -> bool {
 /// Escapes all control and bidi characters (including newlines and ANSI escape codes)
 /// so untrusted file names or symbol text cannot spoof extra output lines or
 /// emit terminal escape sequences.
-fn sanitize_inline(s: &str) -> String {
+pub(crate) fn sanitize_inline(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -166,7 +166,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn sanitize_explore_label(s: &str) -> String {
+pub(crate) fn sanitize_explore_label(s: &str) -> String {
     truncate_chars(&sanitize_inline(s), EXPLORE_MAX_LABEL_CHARS)
 }
 
@@ -296,12 +296,20 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Str
     String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-enum ConfinedRead {
+pub(crate) enum ConfinedRead {
     Content(String),
     Unavailable(String),
 }
 
-fn read_confined_file(repo_root: &Path, rel_path: &str) -> Result<ConfinedRead> {
+pub(crate) fn read_confined_file(repo_root: &Path, rel_path: &str) -> Result<ConfinedRead> {
+    read_confined_file_with_limit(repo_root, rel_path, crate::scanner::MAX_FILE_BYTES)
+}
+
+pub(crate) fn read_confined_file_with_limit(
+    repo_root: &Path,
+    rel_path: &str,
+    max_bytes: u64,
+) -> Result<ConfinedRead> {
     let rel = Path::new(rel_path);
     if rel.is_absolute() {
         bail!(
@@ -333,7 +341,7 @@ fn read_confined_file(repo_root: &Path, rel_path: &str) -> Result<ConfinedRead> 
                     sanitize_inline(rel_path)
                 );
             }
-            match read_regular_file_bounded(&canon_file, crate::scanner::MAX_FILE_BYTES) {
+            match read_regular_file_bounded(&canon_file, max_bytes) {
                 Ok(text) => Ok(ConfinedRead::Content(text)),
                 Err(err) => Ok(ConfinedRead::Unavailable(sanitize_explore_label(
                     &err.to_string(),
@@ -1938,6 +1946,17 @@ fn build_explore_neighbors(db: &Database, sym: &SymbolRecord) -> Result<Vec<Stri
     }
 
     Ok(lines)
+}
+
+pub fn cmd_dead(
+    db: &Database,
+    repo_root: &Path,
+    from: &[String],
+    lang: Option<Language>,
+    include_exported: bool,
+    limit: usize,
+) -> Result<String> {
+    crate::dead::cmd_dead(db, repo_root, from, lang, include_exported, limit)
 }
 
 #[cfg(test)]

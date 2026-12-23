@@ -316,7 +316,14 @@ impl<'a> WalkCtx<'a> {
                     continue;
                 }
                 "call_expression" => {
-                    if let Some(func_node) = node.child_by_field_name("function") {
+                    if let Some(func_node) = node.child_by_field_name("function").and_then(|f| {
+                        // `f::<T>()`, `mod::f::<T>()`, and `x.f::<T>()` wrap the callee in `generic_function`.
+                        if f.kind() == "generic_function" {
+                            f.child_by_field_name("function")
+                        } else {
+                            Some(f)
+                        }
+                    }) {
                         let line = node.start_position().row as u32 + 1;
                         let src = enclosing_callable_index.or(parent_symbol_index);
 
@@ -649,44 +656,84 @@ impl<'a> WalkCtx<'a> {
                     continue;
                 }
 
-                // Match `ident ( ... )` or `Type::ident ( ... )`.
-                if ch.kind() == "identifier"
-                    && i + 1 < children.len()
-                    && children[i + 1].kind() == "token_tree"
-                    && self
-                        .source
-                        .get(children[i + 1].start_byte()..children[i + 1].end_byte())
-                        .is_some_and(|s| s.starts_with('('))
-                {
-                    let line = ch.start_position().row as u32 + 1;
-                    let name = self.node_text(ch).unwrap_or_default();
-                    let call = if i >= 2
-                        && children[i - 1].kind() == "::"
-                        && children[i - 2].kind() == "identifier"
+                // Match `ident ( ... )`, `ident::<...>(...)`, or `Type::ident ( ... )`.
+                if ch.kind() == "identifier" {
+                    let mut arg_idx = i + 1;
+                    let mut skipped_turbofish = false;
+                    if arg_idx + 2 < children.len()
+                        && children[arg_idx].kind() == "::"
+                        && children[arg_idx + 1].kind() == "<"
                     {
-                        // Walk back to the start of the path: `std::fs::read(...)`.
-                        let mut start = i - 2;
-                        while start >= 2
-                            && children[start - 1].kind() == "::"
-                            && matches!(
-                                children[start - 2].kind(),
-                                "identifier" | "self" | "super" | "crate"
-                            )
-                        {
-                            start -= 2;
+                        const MAX_TURBOFISH_TOKENS: usize = 256;
+                        let limit = children.len().min(arg_idx + 1 + MAX_TURBOFISH_TOKENS);
+                        let mut depth: i32 = 0;
+                        let mut k = arg_idx + 1;
+                        while k < limit {
+                            match children[k].kind() {
+                                "<" => depth += 1,
+                                "<<" => depth += 2,
+                                ">" => depth -= 1,
+                                ">>" => depth -= 2,
+                                ";" => {
+                                    depth = -1;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            if depth <= 0 {
+                                break;
+                            }
+                            k += 1;
                         }
-                        let raw = self
+                        if depth == 0 && k < limit {
+                            arg_idx = k + 1;
+                            skipped_turbofish = true;
+                        }
+                    }
+                    if arg_idx < children.len()
+                        && children[arg_idx].kind() == "token_tree"
+                        && self
                             .source
-                            .get(children[start].start_byte()..ch.end_byte())
-                            .unwrap_or_default();
-                        rewrite_scoped_call(raw, current_impl_type, inline_depth)
-                    } else {
-                        ScopedCall { dst: name, relative_to: None }
-                    };
-                    self.push_scoped_call(src, call, line);
-                    stack.push(children[i + 1]);
-                    i += 2;
-                    continue;
+                            .get(children[arg_idx].start_byte()..children[arg_idx].end_byte())
+                            .is_some_and(|s| s.starts_with('('))
+                    {
+                        if skipped_turbofish {
+                            for node_in_tf in &children[i + 1..arg_idx] {
+                                if node_in_tf.kind() == "token_tree" {
+                                    stack.push(*node_in_tf);
+                                }
+                            }
+                        }
+                        let line = ch.start_position().row as u32 + 1;
+                        let name = self.node_text(ch).unwrap_or_default();
+                        let call = if i >= 2
+                            && children[i - 1].kind() == "::"
+                            && children[i - 2].kind() == "identifier"
+                        {
+                            // Walk back to the start of the path: `std::fs::read(...)`.
+                            let mut start = i - 2;
+                            while start >= 2
+                                && children[start - 1].kind() == "::"
+                                && matches!(
+                                    children[start - 2].kind(),
+                                    "identifier" | "self" | "super" | "crate"
+                                )
+                            {
+                                start -= 2;
+                            }
+                            let raw = self
+                                .source
+                                .get(children[start].start_byte()..ch.end_byte())
+                                .unwrap_or_default();
+                            rewrite_scoped_call(raw, current_impl_type, inline_depth)
+                        } else {
+                            ScopedCall { dst: name, relative_to: None }
+                        };
+                        self.push_scoped_call(src, call, line);
+                        stack.push(children[arg_idx]);
+                        i = arg_idx + 1;
+                        continue;
+                    }
                 }
 
                 i += 1;
@@ -1384,5 +1431,52 @@ fn run_tests() {
             assert!(sym.name.chars().count() <= crate::extract::MAX_NAME_CHARS);
             assert!(sym.qualified_name.chars().count() <= crate::extract::MAX_NAME_CHARS);
         }
+    }
+
+    #[test]
+    fn extracts_turbofish_calls_and_macro_turbofish() {
+        let src = r#"
+struct Foo;
+impl Foo {
+    fn make<T>() {}
+    fn caller(&self) {
+        plain_tf::<u32>();
+        imp::open::<String>();
+        Self::make::<u8>();
+        self.inner.decode::<usize>();
+        assert_eq!(macro_tf::<Vec<u8>>(), 1);
+    }
+}
+"#;
+        let extracted = RustExtractor.extract(src).expect("extract should succeed");
+        let calls: Vec<&str> = extracted
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| e.dst_name.as_str())
+            .collect();
+        for expected in ["plain_tf", "imp::open", "Foo::make", "decode", "macro_tf"] {
+            assert!(
+                calls.contains(&expected),
+                "expected {expected} in {calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unclosed_turbofish_chain_in_macro_stays_linear() {
+        let mut src = String::from("fn f() { m!(");
+        for _ in 0..25_000 {
+            src.push_str("a::<");
+        }
+        src.push_str("u32); }\n");
+
+        let t0 = std::time::Instant::now();
+        let _extracted = RustExtractor.extract(&src).expect("extract should succeed");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_secs_f64() < 1.5,
+            "unclosed turbofish chain took too long: {elapsed:?}"
+        );
     }
 }

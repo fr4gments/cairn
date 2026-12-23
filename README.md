@@ -9,10 +9,10 @@ Instead of burning thousands of tokens reading entire 1,000+ line source files j
 - **Cross-file Rust ↔ WGSL linking** — resolves `include_str!`, `include_bytes!`, `include!` (including nested calls inside `concat!(...)`) and links WGSL calls across concatenated shader modules.
 - **Dual interface** — compact plain-text CLI and stdio JSON-RPC 2.0 **MCP server** sharing the same query engine.
 
-## Status (v0.6)
+## Status (v0.7)
 
 Supported languages:
-- **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting and `module::fn()`, `crate::`, `super::`, `self::` paths), `use` imports, and `include_*!` links.
+- **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting, `f::<T>()` turbofish calls, and `module::fn()`, `crate::`, `super::`, `self::` paths), `use` imports, and `include_*!` links.
 - **WGSL** (`.wgsl`) — shader stages (`@vertex`, `@fragment`, `@compute`), functions, structs, `@group/@binding` uniforms/textures, consts, aliases, user function calls (with intrinsic filtering), and uniform/binding reads.
 - **Python** (`.py`, `.pyi`) — classes, functions (including `async def` and decorators), methods (with `self.`/`cls.` rewriting to `Class::method`), uppercase constants, docstrings, calls (with builtin filtering), and `import` statements.
 - **C++** (`.cpp`, `.cc`, `.cxx`, `.c++`, `.hpp`, `.hh`, `.hxx`, `.h++`, `.h`, `.ipp`, `.tpp`, `.inl`) — namespaces, classes, structs, unions, enums, templates, functions, methods (including out-of-line `Class::method` and header declarations), type aliases (`using` / `typedef`), `#define` constants/macros, calls (with `this->` rewriting and stdlib noise filtering), and `#include "..."` cross-file links.
@@ -26,6 +26,9 @@ Known limitations:
 - **Inherited methods**: `this.` / `self.` / `this->` calls (JS/TS, Python, C++) are qualified to the enclosing class (`Sub::method`) without walking inheritance hierarchies, so `callers Base::method` will not include calls made on a subclass instance via `this.method()`.
 - TypeScript `export import x = require(...)` re-export syntax does not emit an include/import edge.
 - **Rust re-exports**: a function called through a `pub use` path (`crate::dial()` for `net::tcp::dial`) stays unresolved; a plain `dial()` call is linked.
+- **Dead-code analysis scope**:
+  - `cairn dead` cannot see callers located in non-UTF-8, HTML/template (e.g. `.html`/`.astro`/`.svelte`), `.gitignored`, or >16 MiB files.
+  - In default orphan mode, functions called only by tests are treated as referenced and not flagged; pass `--from <entry>` to surface code unreachable from production entry points.
 
 ## Benchmarks
 
@@ -98,6 +101,11 @@ cairn --repo /path/to/repo impact --diff --base main...HEAD # only what the bran
 cairn --repo /path/to/repo hotspots
 cairn --repo /path/to/repo hotspots --by fan-in --lang wgsl --limit 10
 
+# Detect unused callable symbols, dead-code islands, and unreferenced files
+cairn --repo /path/to/repo dead
+cairn --repo /path/to/repo dead --include-exported
+cairn --repo /path/to/repo dead --from main
+
 # Single-shot line-budgeted context pack (search + exact source + 1-hop graph)
 cairn --repo /path/to/repo explore "wet surface"
 cairn --repo /path/to/repo explore peint.wgsl:painted_incidence --max-lines 80
@@ -147,7 +155,7 @@ Before executing a query, `cairn` compares each file's `(mtime, size)` against i
 
 ## MCP Server Setup
 
-Run `cairn` as a stdio MCP server exposing 10 tools (`cairn_map`, `cairn_outline`, `cairn_find`, `cairn_show`, `cairn_callers`, `cairn_callees`, `cairn_impact`, `cairn_diff_impact`, `cairn_hotspots`, `cairn_explore`):
+Run `cairn` as a stdio MCP server exposing 11 tools (`cairn_map`, `cairn_outline`, `cairn_find`, `cairn_show`, `cairn_callers`, `cairn_callees`, `cairn_impact`, `cairn_diff_impact`, `cairn_hotspots`, `cairn_explore`, `cairn_dead`):
 
 ```json
 {
@@ -171,6 +179,7 @@ Before reading large `.rs`, `.wgsl`, `.py`, `.cpp`/`.hpp`, `.js`/`.jsx`, or `.ts
 - `cairn callers <symbol>` / `cairn callees <symbol>` / `cairn impact <symbol>`
 - `cairn impact --diff [--staged | --base <ref>]` (aggregated blast radius of modified symbols from `git diff`)
 - `cairn hotspots [--by score|fan-in|fan-out|size]` (coupling and size radar)
+- `cairn dead [--include-exported | --from <entry>]` (unused symbols, dead-code islands, unreferenced files)
 ```
 
 ## Adding a New Language
@@ -192,6 +201,7 @@ Before reading large `.rs`, `.wgsl`, `.py`, `.cpp`/`.hpp`, `.js`/`.jsx`, or `.ts
 - `src/db.rs` — SQLite schema (`meta`, `files`, `symbols`, `edges`, `symbols_fts` FTS5) + cross-file edge resolver.
 - `src/scanner.rs` — `.gitignore`-aware incremental scanner (`ignore` crate).
 - `src/git.rs` — hardened `git diff` runner and unified-diff hunk parser.
+- `src/dead.rs` — unused symbol, dead-code island, and unreferenced file detector (orphan and `--from` reachability modes).
 - `src/query.rs` — target resolver and compact plain-text formatters.
 - `src/mcp.rs` — newline-delimited JSON-RPC 2.0 MCP server over stdio.
 - `src/main.rs` — `clap` CLI entrypoint.
