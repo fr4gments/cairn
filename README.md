@@ -32,20 +32,20 @@ Known limitations:
 
 ## Benchmarks
 
-Single native release binary: **16.4 MB** *(15.6 MiB)* (6 bundled tree-sitter grammars: Rust, WGSL, Python, C++, JavaScript, TypeScript/TSX — 12 MCP tools, no runtime, no background daemon).
+Single native release binary: **16.6 MB** *(15.9 MiB)* (6 bundled tree-sitter grammars: Rust, WGSL, Python, C++, JavaScript, TypeScript/TSX — 12 MCP tools, no runtime, no background daemon).
 
-Measured on Linux x86-64 (**v0.7.0** release build, median of 5 runs; index sizes in decimal MB; 293-file Python/Rust row originally measured on v0.3.0):
+Measured on Linux x86-64 (**v0.8.0** release build, median of 5 runs; index sizes in decimal MB; 293-file Python/Rust row originally measured on v0.3.0):
 
-| Workload | Cold scan | Single-file edit (incremental) | Warm no-change check | Query (`find` / `callers` / `impact` / `explore`) | `dead` | Index size |
-|---|---:|---:|---:|---:|---:|---:|
-| **4,000 Rust files** *(43,989 symbols, 39,990 edges)* | **1,020 ms** | **17.0 ms** | **16.3 ms** | **2.2 – 2.6 ms** (`hotspots`: **91.2 ms**) | **518.7 ms** | **16.2 MB** |
-| **313 mixed files** *(232 Rust, 69 WGSL, 12 Python — 7,301 symbols, 37,995 edges)* | **990 ms** | **10.7 ms** | **6.1 ms** | **2.1 – 3.8 ms** (`hotspots`: **28.3 ms**) | **746.5 ms** | **8.6 MB** |
-| **50 mixed files** *(49 TypeScript, 1 JavaScript — 212 symbols, 1,303 edges)* | **35.2 ms** | **3.8 ms** | **3.1 ms** | **2.1 – 2.9 ms** (`hotspots`: **3.4 ms**) | **23.5 ms** | **0.35 MB** |
-| **293 mixed files** *(284 Python, 9 Rust — 4,079 symbols, 20,485 edges; v0.3.0)* | **539 ms** | **27.1 ms** *(3,231-line file)* | **6.2 ms** | **2.1 – 3.3 ms** (`hotspots`: **16.7 ms**) | — | **5.2 MB** |
+| Workload | Cold scan | Single-file edit (incremental) | Warm no-change check | Query (`find` / `callers` / `impact` / `explore`) | `trace` | `dead` | Index size |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **4,000 Rust files** *(43,989 symbols, 39,990 edges)* | **1,018 ms** | **17.9 ms** | **15.8 ms** | **2.0 – 2.4 ms** (`hotspots`: **87.0 ms**) | **125.2 ms** | **481.6 ms** | **16.3 MB** |
+| **313 mixed files** *(232 Rust, 69 WGSL, 12 Python — 7,338 symbols, 38,177 edges)* | **1,043 ms** | **11.2 ms** | **6.4 ms** | **2.3 – 4.5 ms** (`hotspots`: **33.3 ms**) | **43.4 ms** | **763.6 ms** | **8.6 MB** |
+| **50 mixed files** *(49 TypeScript, 1 JavaScript — 212 symbols, 1,303 edges)* | **37.1 ms** | **4.0 ms** | **3.3 ms** | **2.2 – 2.6 ms** (`hotspots`: **3.6 ms**) | **3.4 ms** | **23.3 ms** | **0.35 MB** |
+| **293 mixed files** *(284 Python, 9 Rust — 4,079 symbols, 20,485 edges; v0.3.0)* | **539 ms** | **27.1 ms** *(3,231-line file)* | **6.2 ms** | **2.1 – 3.3 ms** (`hotspots`: **16.7 ms**) | — | — | **5.2 MB** |
 
 ### Token Efficiency (Context Reduction)
 
-Estimated token footprint (`chars / 4`) on real navigation, diff-review, and dead-code tasks, comparing **reading the involved source files in full** vs. **`cairn` queries** (`impact --diff` and `dead` measured on **v0.7.0**):
+Estimated token footprint (`chars / 4`) on real navigation, path-tracing, diff-review, and dead-code tasks, comparing **reading the involved source files in full** vs. **`cairn` queries** (`trace`, `impact --diff`, and `dead` measured on **v0.8.0**):
 
 | Task | Involved files | Full-file read | With `cairn` | Reduction |
 |---|---:|---:|---:|---:|
@@ -54,11 +54,13 @@ Estimated token footprint (`chars / 4`) on real navigation, diff-review, and dea
 | Outline a 3,231-line Python file + show 1 method (`outline` + `show`) | 1 file (3,231 lines) | ~37,303 tok | **~2,050 tok** | **-94.5%** (18×) |
 | Locate & inspect 1 method + callers in a 3,231-line Python file (`explore`) | 1 file (3,231 lines) | ~37,303 tok | **~172 tok** | **-99.5%** (217×) |
 | Inspect a Python method + 1-hop callers (`explore`) | 3 files (1,300 lines) | ~13,044 tok | **~488 tok** | **-96.3%** (27×) |
-| Blast radius of a 2-function Rust edit (`impact --diff`, default `--limit 60`, 84 ms) | 8 files (12,702 lines) | ~114,398 tok | **~1,052 tok** | **-99.1%** (109×) |
-| Reachability audit on `cairn` (`dead --from src/main.rs:main`) | 15 files (19,665 lines) | ~177,739 tok | **~166 tok** | **-99.9%** (1,074×) |
-| Repo-wide orphan scan on mixed Rust/WGSL/Python repo (`dead --limit 20`, 775 ms) | 313 files (136,398 lines) | ~1,359,447 tok | **~114 tok** | **-99.99%** (11,951×) |
+| Trace a 4–5 hop Rust call chain with snippets (`trace main extern_c_ranges --snippets`, 8.0 ms) | 3 files (6,493 lines) | ~56,530 tok | **~604 tok** | **-98.9%** (94×) |
+| Trace Rust → `include_str!` → WGSL chain (`trace clouds.rs:new wrap_cell --snippets`, 40.8 ms) | 2 files (433 lines) | ~4,340 tok | **~237 tok** | **-94.5%** (18×) |
+| Blast radius of a 2-function Rust edit (`impact --diff`, default `--limit 60`, 88.5 ms) | 8 files (12,714 lines) | ~114,491 tok | **~1,052 tok** | **-99.1%** (109×) |
+| Reachability audit on `cairn` (`dead --from src/main.rs:main`, 110 ms) | 17 files (23,144 lines) | ~207,598 tok | **~166 tok** | **-99.9%** (1,254×) |
+| Repo-wide orphan scan on mixed Rust/WGSL/Python repo (`dead --limit 20`, 781 ms) | 313 files (137,021 lines) | ~1,366,314 tok | **~114 tok** | **-99.99%** (12,012×) |
 
-> *Note: baselines compare against reading the involved files in full. Compared to agents using `grep` plus targeted line-range reads, net savings are smaller because `grep` already avoids full-file reads, while `explore`, `impact --diff`, and `dead` still cut round-trips by collapsing search, source slicing, and cross-file call-graph analysis into a single call.*
+> *Note: baselines compare against reading the involved files in full. Compared to agents using `grep` plus targeted line-range reads, net savings are smaller because `grep` already avoids full-file reads, while `explore`, `trace`, `impact --diff`, and `dead` still cut round-trips by collapsing search, source slicing, and cross-file call-graph analysis into a single call.*
 
 ## Install
 
@@ -150,6 +152,30 @@ cairn --repo /path/to/repo explore peint.wgsl:painted_incidence --max-lines 80
 
 All query commands automatically refresh changed files before running (pass `--no-refresh` to skip).
 
+## Tracing Execution Paths
+
+`cairn trace <from> <to>` finds the shortest call/include chains across files and languages (here Rust → `include_str!` → WGSL compute shader):
+
+```text
+Trace from clouds.rs:new (4 matches) to wrap_cell (2 matches) (found 1 path(s), max_depth=8):
+Path 1 (4 hops, exact):
+  #4899 | method | proto-artistique/crates/render-core/src/clouds.rs:L23 | CloudNoiseResources::new
+    --[includes_file, L58, exact]-->
+      | include_str!("../shaders/cloud_noise_gen.wgsl").into(),
+  file   | proto-artistique/crates/render-core/shaders/cloud_noise_gen.wgsl
+    --[shader_entry, L117, exact]-->
+      | @compute @workgroup_size(4, 4, 4)
+  #5102 | shader | proto-artistique/crates/render-core/shaders/cloud_noise_gen.wgsl:L117 | gen_detail_32
+    --[calls, L126, exact]-->
+      | let r = worley3_inv_tile(uvw, 4, 409u);
+  #5099 | fn     | proto-artistique/crates/render-core/shaders/cloud_noise_gen.wgsl:L69 | worley3_inv_tile
+    --[calls, L78, exact]-->
+      | let cell = wrap_cell(base_cell + off, period);
+  #5094 | fn     | proto-artistique/crates/render-core/shaders/cloud_noise_gen.wgsl:L7 | wrap_cell
+```
+
+Endpoints can be functions, methods, `#id`, `file:symbol`, files, containers (`trace Database escape_like`), or Rust modules (`trace db escape_like`). Pass `--exact` to skip dynamic trait/prototype dispatch and ambiguous homonym fallback, and `--snippets` to inline each calling line.
+
 ## Reviewing a Diff
 
 `cairn impact --diff` maps changed lines to symbols, then lists their callers:
@@ -207,7 +233,7 @@ Example output:
 {
   "mcpServers": {
     "cairn": {
-      "command": "cairn",
+      "command": "/home/you/.local/bin/cairn",
       "args": ["--repo", "/path/to/your/repo", "mcp"]
     }
   }
