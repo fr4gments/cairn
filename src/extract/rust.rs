@@ -1474,8 +1474,9 @@ impl Foo {
         let t0 = std::time::Instant::now();
         let _extracted = RustExtractor.extract(&src).expect("extract should succeed");
         let elapsed = t0.elapsed();
+        // About 0.5 s when linear and 40 s when quadratic: leave room for slow CI runners.
         assert!(
-            elapsed.as_secs_f64() < 1.5,
+            elapsed.as_secs_f64() < 10.0,
             "unclosed turbofish chain took too long: {elapsed:?}"
         );
     }

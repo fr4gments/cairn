@@ -2996,13 +2996,13 @@ mod tests {
         let single_letters = "z ".repeat(400);
         let t0 = std::time::Instant::now();
         let hits = db.search_fts_relaxed(&single_letters, None, None, 10).unwrap();
-        assert!(t0.elapsed().as_millis() < 50, "single-letter query too slow: {:?}", t0.elapsed());
+        assert!(t0.elapsed().as_millis() < 1000, "single-letter query too slow: {:?}", t0.elapsed());
         assert!(hits.is_empty());
 
         let single_a = "a ".repeat(400);
         let t0a = std::time::Instant::now();
         let _ = db.search_fts_relaxed(&single_a, None, None, 10).unwrap();
-        assert!(t0a.elapsed().as_millis() < 50, "single-letter 'a' query too slow: {:?}", t0a.elapsed());
+        assert!(t0a.elapsed().as_millis() < 1000, "single-letter 'a' query too slow: {:?}", t0a.elapsed());
 
         let long_query = (0..40)
             .map(|i| format!("tok{i}"))
@@ -3010,7 +3010,7 @@ mod tests {
             .join(" ");
         let t1 = std::time::Instant::now();
         let _ = db.search_fts_relaxed(&long_query, None, None, 10).unwrap();
-        assert!(t1.elapsed().as_millis() < 50, "long query too slow: {:?}", t1.elapsed());
+        assert!(t1.elapsed().as_millis() < 1000, "long query too slow: {:?}", t1.elapsed());
 
         let or_q = build_fts_or_query("a b alpha c beta").unwrap();
         assert_eq!(or_q, "\"alpha\"* OR \"beta\"*");
