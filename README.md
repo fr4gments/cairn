@@ -32,19 +32,20 @@ Known limitations:
 
 ## Benchmarks
 
-Single native release binary: **15 MB** (6 bundled tree-sitter grammars: Rust, WGSL, Python, C++, JavaScript, TypeScript/TSX — no runtime, no background daemon).
+Single native release binary: **16.4 MB** *(15.6 MiB)* (6 bundled tree-sitter grammars: Rust, WGSL, Python, C++, JavaScript, TypeScript/TSX — 11 MCP tools, no runtime, no background daemon).
 
-Measured on Linux x86-64 (release build, median of 3–5 runs; timings originally collected on v0.2.0–v0.3.0, with the 4,000-file workload verified equivalent on v0.4.0):
+Measured on Linux x86-64 (**v0.7.0** release build, median of 5 runs; index sizes in decimal MB; 293-file Python/Rust row originally measured on v0.3.0):
 
-| Workload | Cold scan | Single-file edit (incremental) | Warm no-change check | Query (`find` / `callers` / `impact` / `explore`) | Index size |
-|---|---:|---:|---:|---:|---:|
-| **4,000 Rust files** (40,000 call edges) | **591 ms** | **16.9 ms** | **16.1 ms** | **2.2 – 3.4 ms** | **6.1 MB** |
-| **303 mixed files** (226 Rust, 66 WGSL, 11 Python — 6,857 symbols, 35,865 edges) | **901 ms** | **17.9 ms** | **4.0 ms** | — | **7.6 MB** |
-| **293 mixed files** (284 Python, 9 Rust — 4,079 symbols, 20,485 edges) | **539 ms** | **27.1 ms** *(3,231-line file)* | **6.2 ms** | **2.1 – 3.3 ms** (`hotspots`: **16.7 ms**) | **5.2 MB** |
+| Workload | Cold scan | Single-file edit (incremental) | Warm no-change check | Query (`find` / `callers` / `impact` / `explore`) | `dead` | Index size |
+|---|---:|---:|---:|---:|---:|---:|
+| **4,000 Rust files** *(43,989 symbols, 39,990 edges)* | **1,020 ms** | **17.0 ms** | **16.3 ms** | **2.2 – 2.6 ms** (`hotspots`: **91.2 ms**) | **518.7 ms** | **16.2 MB** |
+| **313 mixed files** *(232 Rust, 69 WGSL, 12 Python — 7,301 symbols, 37,995 edges)* | **990 ms** | **10.7 ms** | **6.1 ms** | **2.1 – 3.8 ms** (`hotspots`: **28.3 ms**) | **746.5 ms** | **8.6 MB** |
+| **50 mixed files** *(49 TypeScript, 1 JavaScript — 212 symbols, 1,303 edges)* | **35.2 ms** | **3.8 ms** | **3.1 ms** | **2.1 – 2.9 ms** (`hotspots`: **3.4 ms**) | **23.5 ms** | **0.35 MB** |
+| **293 mixed files** *(284 Python, 9 Rust — 4,079 symbols, 20,485 edges; v0.3.0)* | **539 ms** | **27.1 ms** *(3,231-line file)* | **6.2 ms** | **2.1 – 3.3 ms** (`hotspots`: **16.7 ms**) | — | **5.2 MB** |
 
 ### Token Efficiency (Context Reduction)
 
-Estimated token footprint (`chars / 4`) on real navigation tasks across the two mixed codebases above, comparing **reading the involved source files in full** vs. **`cairn` queries**:
+Estimated token footprint (`chars / 4`) on real navigation, diff-review, and dead-code tasks, comparing **reading the involved source files in full** vs. **`cairn` queries** (`impact --diff` and `dead` measured on **v0.7.0**):
 
 | Task | Involved files | Full-file read | With `cairn` | Reduction |
 |---|---:|---:|---:|---:|
@@ -53,8 +54,11 @@ Estimated token footprint (`chars / 4`) on real navigation tasks across the two 
 | Outline a 3,231-line Python file + show 1 method (`outline` + `show`) | 1 file (3,231 lines) | ~37,303 tok | **~2,050 tok** | **-94.5%** (18×) |
 | Locate & inspect 1 method + callers in a 3,231-line Python file (`explore`) | 1 file (3,231 lines) | ~37,303 tok | **~172 tok** | **-99.5%** (217×) |
 | Inspect a Python method + 1-hop callers (`explore`) | 3 files (1,300 lines) | ~13,044 tok | **~488 tok** | **-96.3%** (27×) |
+| Blast radius of a 2-function Rust edit (`impact --diff`, default `--limit 60`, 84 ms) | 8 files (12,702 lines) | ~114,398 tok | **~1,052 tok** | **-99.1%** (109×) |
+| Reachability audit on `cairn` (`dead --from src/main.rs:main`) | 15 files (19,665 lines) | ~177,739 tok | **~166 tok** | **-99.9%** (1,074×) |
+| Repo-wide orphan scan on mixed Rust/WGSL/Python repo (`dead --limit 20`, 775 ms) | 313 files (136,398 lines) | ~1,359,447 tok | **~114 tok** | **-99.99%** (11,951×) |
 
-> *Note: baselines compare against reading the involved files in full. Compared to agents using `grep` plus targeted line-range reads, net savings are smaller because `grep` already avoids full-file reads, while `explore` still cuts round-trips by collapsing search, source slicing, and 1-hop call-graph lookup into a single call.*
+> *Note: baselines compare against reading the involved files in full. Compared to agents using `grep` plus targeted line-range reads, net savings are smaller because `grep` already avoids full-file reads, while `explore`, `impact --diff`, and `dead` still cut round-trips by collapsing search, source slicing, and cross-file call-graph analysis into a single call.*
 
 ## Install
 
