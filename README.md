@@ -1,15 +1,46 @@
 # cairn
 
-Lightweight SQLite code-graph and symbol index for AI coding agents (**CLI + MCP**).
+**Your coding agent opens file after file to answer "who calls this?". `cairn` answers from a local code graph, in one call.**
 
-Instead of burning thousands of tokens reading entire 1,000+ line source files just to locate a function or trace callers, `cairn` indexes a repository into a local SQLite database stored **outside** the repository (`$XDG_CACHE_HOME/cairn/<hash>.db`, fallback `~/.cache/cairn/<hash>.db` on Unix or `%LOCALAPPDATA%\cairn\<hash>.db` on Windows, mode `0600`) using **tree-sitter + FTS5 + a call/include graph**, and serves compact, token-efficient answers to agents and developers.
+One Rust binary that indexes your repository into SQLite and gives short answers, with files and line numbers, over **MCP** or the command line. Works with Rust, Python, C++, JavaScript, TypeScript and WGSL. No daemon, no network access, nothing written to your repository. No agent required either: every query is a plain CLI command you can run yourself.
 
-- **Single fast Rust binary** — 6 bundled tree-sitter grammars (Rust, WGSL, Python, C++, JavaScript, TypeScript/TSX), prebuilt binaries for Linux/macOS/Windows, no daemons, no LSP servers, no runtime required.
-- **1-turn context & execution tracing (`explore`, `trace`)** — `explore` packs search + exact source + 1-hop graph under a strict line budget; `trace` finds the shortest call/include chains `A → … → B` across files and languages with inline call-site snippets.
-- **Pre-commit diff blast radius (`impact --diff`)** — maps `git diff` (`--staged`, `--base main...HEAD`, untracked files) to modified and deleted/renamed symbols and lists every affected transitive caller.
-- **Read-only dead-code & reachability tree-shaking (`dead`)** — detects unused callables, dead-code islands (`A ↔ B`), and unreferenced files in repo-wide orphan mode or entry-point reachability mode (`--from main`).
-- **Cross-file & cross-language linking** — links Rust ↔ WGSL (`include_str!`, `include_bytes!`, `include!`, `concat!(...)`), JavaScript ↔ TypeScript/TSX (NodeNext `.js`→`.ts`, barrels, CommonJS/ESM, JSX), C++ `#include "..."`, and Rust `module::fn` / turbofish `f::<T>()` calls.
-- **Incremental auto-refresh & dual CLI + MCP interface** — checks `(mtime, size)` in a few milliseconds before every query; exposes 12 compact CLI commands and 12 stdio JSON-RPC 2.0 MCP tools (`cairn mcp-config` generates ready-to-paste config in one command).
+**[Download the latest release](https://github.com/fr4gments/cairn/releases/latest)** for Linux (x86_64, arm64), macOS (Apple silicon, Intel) or Windows (x86_64).
+
+![Terminal demo: cairn trace shows the five calls between the MCP server and the git code, then cairn impact --diff lists the callers broken by a renamed function](docs/demo.gif)
+
+*"How does an MCP request reach the git code?"*, asked on `cairn`'s own source:
+
+| How the agent finds out | Calls | Tokens read |
+|---|---:|---:|
+| Reads the 3 files in full | 3 | ~47,900 |
+| Runs `grep` for each function on the path, then reads that function | 12 | ~12,000 |
+| `cairn trace run_mcp_server collect_git_diff --snippets` | **1** | **~235** |
+
+*Measured on v0.8.0, with tokens estimated as `chars / 4`. The `grep` row is a best case: every search finds the right function first time. See [more tasks](#token-efficiency-context-reduction) and [speed benchmarks](#benchmarks).*
+
+## Quick Start
+
+1. **Get the binary.** Download a [prebuilt release](https://github.com/fr4gments/cairn/releases/latest) (no Rust toolchain needed, [commands and checksums here](#1-prebuilt-binaries-github-releases)), or build it with Cargo:
+
+   ```bash
+   cargo install --git https://github.com/fr4gments/cairn --locked
+   ```
+
+2. **Ask something.** The first query builds the index:
+
+   ```bash
+   cd your-project
+   cairn map                      # repository overview
+   cairn explore "parse config"   # search + source + callers, in one answer
+   ```
+
+3. **Connect your agent** (optional). This prints the JSON to paste into your MCP client:
+
+   ```bash
+   cairn mcp-config
+   ```
+
+   Then add the [prompt snippet](#prompt-snippet-for-ai-agents-agentsmd--claudemd) to your agent's instructions, so it asks `cairn` before opening large files.
 
 ## Key Capabilities (CLI & 12 MCP Tools)
 
@@ -28,6 +59,15 @@ Instead of burning thousands of tokens reading entire 1,000+ line source files j
 | `impact <symbol>` | `cairn_impact` | Transitive blast radius of changing one symbol, grouped by file |
 | `map` | `cairn_map` | Compact repository overview: languages, top directories, and entry points |
 | `mcp-config` | — | Print ready-to-paste `mcpServers` JSON with absolute paths (does not create/open DB) |
+
+### In Detail
+
+- **Single fast Rust binary** — 6 bundled tree-sitter grammars (Rust, WGSL, Python, C++, JavaScript, TypeScript/TSX), prebuilt binaries for Linux/macOS/Windows, no daemons, no LSP servers, no runtime required.
+- **1-turn context & execution tracing (`explore`, `trace`)** — `explore` packs search + exact source + 1-hop graph under a strict line budget; `trace` finds the shortest call/include chains `A → … → B` across files and languages with inline call-site snippets.
+- **Pre-commit diff blast radius (`impact --diff`)** — maps `git diff` (`--staged`, `--base main...HEAD`, untracked files) to modified and deleted/renamed symbols and lists every affected transitive caller.
+- **Read-only dead-code & reachability tree-shaking (`dead`)** — detects unused callables, dead-code islands (`A ↔ B`), and unreferenced files in repo-wide orphan mode or entry-point reachability mode (`--from main`).
+- **Cross-file & cross-language linking** — links Rust ↔ WGSL (`include_str!`, `include_bytes!`, `include!`, `concat!(...)`), JavaScript ↔ TypeScript/TSX (NodeNext `.js`→`.ts`, barrels, CommonJS/ESM, JSX), C++ `#include "..."`, and Rust `module::fn` / turbofish `f::<T>()` calls.
+- **Incremental auto-refresh & dual CLI + MCP interface** — checks `(mtime, size)` in a few milliseconds before every query; exposes 12 compact CLI commands and 12 stdio JSON-RPC 2.0 MCP tools (`cairn mcp-config` generates ready-to-paste config in one command).
 
 ## Status (v0.8)
 
