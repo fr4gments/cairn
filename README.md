@@ -379,4 +379,4 @@ Before reading large `.rs`, `.wgsl`, `.glsl`/`.vert`/`.frag`/`.comp`, `.py`, `.c
 
 ## License
 
-MIT + NO CLAUDE License (MITNC-1.0) (`LicenseRef-MITNC-1.0`) — see [LICENSE](LICENSE).
+MIT + No Capture License (MITNC-1.1) (`LicenseRef-MITNC-1.1`) — see [LICENSE](LICENSE).
