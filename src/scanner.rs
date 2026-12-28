@@ -158,6 +158,9 @@ pub(crate) fn is_skipped_path(repo_root: &Path, rel_path: &str) -> bool {
         ".svelte-kit",
         ".turbo",
         ".parcel-cache",
+        ".zig-cache",
+        "zig-cache",
+        "zig-out",
     ];
     let segments: Vec<&str> = rel_path.split('/').collect();
     if let Some(last) = segments.last() {
@@ -220,6 +223,10 @@ mod tests {
         assert!(!is_skipped_path(&dir, "src/app.ts"));
         assert!(!is_skipped_path(&dir, "src/Button.tsx"));
         assert!(!is_skipped_path(&dir, "lib/util.mjs"));
+        assert!(is_skipped_path(&dir, "zig-cache/o/abc/foo.zig"));
+        assert!(is_skipped_path(&dir, "zig-out/bin/app.zig"));
+        assert!(!is_skipped_path(&dir, "src/chunk.zig"));
+        assert!(!is_skipped_path(&dir, "shaders/voxel.frag"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

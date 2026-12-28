@@ -2,7 +2,7 @@
 
 **Your coding agent opens file after file to answer "who calls this?". `cairn` answers from a local code graph, in one call.**
 
-One Rust binary that indexes your repository into SQLite and gives short answers, with files and line numbers, over **MCP** or the command line. Works with Rust, Python, C++, JavaScript, TypeScript and WGSL. No daemon, no network access, nothing written to your repository. No agent required either: every query is a plain CLI command you can run yourself.
+One Rust binary that indexes your repository into SQLite and gives short answers, with files and line numbers, over **MCP** or the command line. Works with Rust, Python, C++, JavaScript, TypeScript, Zig, WGSL and GLSL. No daemon, no network access, nothing written to your repository. No agent required either: every query is a plain CLI command you can run yourself.
 
 **[Download the latest release](https://github.com/fr4gments/cairn/releases/latest)** for Linux (x86_64, arm64), macOS (Apple silicon, Intel) or Windows (x86_64).
 
@@ -54,7 +54,7 @@ One Rust binary that indexes your repository into SQLite and gives short answers
 | `find <query>` | `cairn_find` | FTS5 symbol search ranked exact-first with `--lang` and `--kind` filters |
 | `outline <file>` | `cairn_outline` | File symbol outline with IDs, kinds, line ranges, and signatures |
 | `show <file:symbol>` | `cairn_show` | Exact source lines of a single symbol from disk (with optional `--context`) |
-| `callers <symbol>` | `cairn_callers` | Incoming callers (plus Rust `include_*!` links for WGSL files) |
+| `callers <symbol>` | `cairn_callers` | Incoming callers (plus Rust `include_*!`, Zig `@embedFile`, and C++/GLSL `#include` links for shader files) |
 | `callees <symbol>` | `cairn_callees` | Outgoing calls, uniform reads, imports, and file includes |
 | `impact <symbol>` | `cairn_impact` | Transitive blast radius of changing one symbol, grouped by file |
 | `map` | `cairn_map` | Compact repository overview: languages, top directories, and entry points |
@@ -62,22 +62,24 @@ One Rust binary that indexes your repository into SQLite and gives short answers
 
 ### In Detail
 
-- **Single fast Rust binary** — 6 bundled tree-sitter grammars (Rust, WGSL, Python, C++, JavaScript, TypeScript/TSX), prebuilt binaries for Linux/macOS/Windows, no daemons, no LSP servers, no runtime required.
+- **Single fast Rust binary** — 8 bundled tree-sitter grammars (Rust, WGSL, GLSL, Python, C++, JavaScript, TypeScript/TSX, Zig), prebuilt binaries for Linux/macOS/Windows, no daemons, no LSP servers, no runtime required.
 - **1-turn context & execution tracing (`explore`, `trace`)** — `explore` packs search + exact source + 1-hop graph under a strict line budget; `trace` finds the shortest call/include chains `A → … → B` across files and languages with inline call-site snippets.
 - **Pre-commit diff blast radius (`impact --diff`)** — maps `git diff` (`--staged`, `--base main...HEAD`, untracked files) to modified and deleted/renamed symbols and lists every affected transitive caller.
 - **Read-only dead-code & reachability tree-shaking (`dead`)** — detects unused callables, dead-code islands (`A ↔ B`), and unreferenced files in repo-wide orphan mode or entry-point reachability mode (`--from main`).
-- **Cross-file & cross-language linking** — links Rust ↔ WGSL (`include_str!`, `include_bytes!`, `include!`, `concat!(...)`), JavaScript ↔ TypeScript/TSX (NodeNext `.js`→`.ts`, barrels, CommonJS/ESM, JSX), C++ `#include "..."`, and Rust `module::fn` / turbofish `f::<T>()` calls.
+- **Cross-file & cross-language linking** — links Rust ↔ WGSL (`include_str!`, `include_bytes!`, `include!`, `concat!(...)`), Zig ↔ GLSL/WGSL (`@embedFile`, `@import`, `@cInclude`, file-module calls), GLSL `#include "..."`, JavaScript ↔ TypeScript/TSX (NodeNext `.js`→`.ts`, barrels, CommonJS/ESM, JSX), C++ `#include "..."`, and Rust `module::fn` / turbofish `f::<T>()` calls.
 - **Incremental auto-refresh & dual CLI + MCP interface** — checks `(mtime, size)` in a few milliseconds before every query; exposes 12 compact CLI commands and 12 stdio JSON-RPC 2.0 MCP tools (`cairn mcp-config` generates ready-to-paste config in one command).
 
-## Status (v0.8)
+## Status (v0.9)
 
 Supported languages:
 - **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting, `f::<T>()` turbofish calls, and `module::fn()`, `crate::`, `super::`, `self::` paths), `use` imports, and `include_*!` links.
 - **WGSL** (`.wgsl`) — shader stages (`@vertex`, `@fragment`, `@compute`), functions, structs, `@group/@binding` uniforms/textures, consts, aliases, user function calls (with intrinsic filtering), and uniform/binding reads.
+- **GLSL** (`.glsl`, `.vert`, `.frag`, `.comp`, `.geom`, `.tesc`, `.tese`, `.vsh`, `.fsh`, `.gsh`, `.rgen`, `.rmiss`, `.rchit`, `.rahit`, `.rint`, `.rcall`) — `main()` shader stages, functions (including OpenGL ES `highp`/`mediump`/`lowp` qualifiers and user-defined shadows of built-ins like `inverse`/`round`), forward declarations, structs, `const`/`shared` globals, `#define` macros, `#include "..."`, standalone uniforms/samplers, `uniform struct` bindings, interface blocks (including field-level `ReadsUniform` attribution on unnamed blocks), and GLSL/Vulkan built-in filtering.
 - **Python** (`.py`, `.pyi`) — classes, functions (including `async def` and decorators), methods (with `self.`/`cls.` rewriting to `Class::method`), uppercase constants, docstrings, calls (with builtin filtering), and `import` statements.
 - **C++** (`.cpp`, `.cc`, `.cxx`, `.c++`, `.hpp`, `.hh`, `.hxx`, `.h++`, `.h`, `.ipp`, `.tpp`, `.inl`) — namespaces, classes, structs, unions, enums, templates, functions, methods (including out-of-line `Class::method` and header declarations), type aliases (`using` / `typedef`), `#define` constants/macros, calls (with `this->` rewriting and stdlib noise filtering), and `#include "..."` cross-file links.
 - **JavaScript** (`.js`, `.mjs`, `.cjs`, `.jsx`) — functions, async/generator functions, arrow/function expressions, classes, methods, class arrow fields, uppercase/exported constants, CommonJS `exports.*` / `module.exports.*` and `require(...)`, ESM `import`/`export ... from`, dynamic `import(...)`, JSX component render edges, `this.` rewriting, and global/prototype noise filtering.
 - **TypeScript / TSX** (`.ts`, `.mts`, `.cts`, `.tsx`, `.d.ts`) — everything from JavaScript plus interfaces, type aliases, enums, namespaces, overload/abstract/ambient declarations (`is_declaration`), NodeNext `.js`→`.ts` remapping, extensionless & `index.*` barrel resolution, and JS↔TS cross-file call linking.
+- **Zig** (`.zig`) — structs, unions, opaques, enums, error sets, consts, vars, functions, methods, `extern fn` declarations, generic type functions (`fn Box(comptime T: type) type { return struct { ... }; }`), `test` blocks, `@import` file-module alias calls (`chunk::flush`), `@embedFile` / `@cInclude` links, `@call(...)`, `self`/`Self`/`@This()` calls, and `std`/`builtin` noise filtering.
 
 Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
 - C, HTML/CSS, Assembly.
@@ -85,6 +87,7 @@ Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
 Known limitations:
 - **Inherited methods**: `this.` / `self.` / `this->` calls (JS/TS, Python, C++) are qualified to the enclosing class (`Sub::method`) without walking inheritance hierarchies, so `callers Base::method` will not include calls made on a subclass instance via `this.method()`.
 - TypeScript `export import x = require(...)` re-export syntax does not emit an include/import edge.
+- **Zig generic type aliases**: `const List = ListType(u8); List.init()` is not linked back to `ListType::init`, so `callers` and `trace` will not resolve calls through instantiated generic type aliases.
 - **Rust re-exports**: a function called through a `pub use` path (`crate::dial()` for `net::tcp::dial`) stays unresolved; a plain `dial()` call is linked.
 - **Dead-code analysis scope**:
   - `cairn dead` cannot see callers located in non-UTF-8, HTML/template (e.g. `.html`/`.astro`/`.svelte`), `.gitignored`, or >16 MiB files.
@@ -92,7 +95,7 @@ Known limitations:
 
 ## Benchmarks
 
-Single native release binary: **16.6 MB** *(15.9 MiB)* (6 bundled tree-sitter grammars: Rust, WGSL, Python, C++, JavaScript, TypeScript/TSX — 12 MCP tools, no runtime, no background daemon).
+Single native release binary: **18.3 MB** *(17.5 MiB)* (8 bundled tree-sitter grammars: Rust, WGSL, GLSL, Python, C++, JavaScript, TypeScript/TSX, Zig — 12 MCP tools, no runtime, no background daemon).
 
 Measured on Linux x86-64 (**v0.8.0** release build, median of 5 runs; index sizes in decimal MB; 293-file Python/Rust row originally measured on v0.3.0):
 
@@ -134,10 +137,10 @@ Download prebuilt archives from [GitHub Releases](https://github.com/fr4gments/c
 - **Windows**: `.zip` for `x86_64`
 - **Checksums**: verify downloads against `SHA256SUMS.txt` attached to each release.
 
-Example (Linux/macOS, `v0.8.0`):
+Example (Linux/macOS, `v0.9.0`):
 
 ```bash
-TAG="v0.8.0"
+TAG="v0.9.0"
 TARGET="x86_64-unknown-linux-musl" # or x86_64-unknown-linux-gnu, aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
 curl -fsSLO "https://github.com/fr4gments/cairn/releases/download/${TAG}/cairn-${TAG}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/fr4gments/cairn/releases/download/${TAG}/SHA256SUMS.txt"
@@ -180,7 +183,7 @@ cairn --repo /path/to/repo find wet_surface --lang wgsl --kind fn
 # Read ONLY a symbol's exact source lines from disk
 cairn --repo /path/to/repo show peint.wgsl:painted_incidence
 
-# Trace incoming callers (and Rust include_str! links for WGSL files)
+# Trace incoming callers (and Rust include_*!, Zig @embedFile, or C++/GLSL #include links for shader files)
 cairn --repo /path/to/repo callers mineral_air
 
 # Trace outgoing calls/references
@@ -337,7 +340,7 @@ Example output:
 
 ```text
 Code navigation: `cairn` is installed globally with a SQLite index stored outside the repo that refreshes automatically on every query (no manual scan needed).
-Before reading large `.rs`, `.wgsl`, `.py`, `.cpp`/`.hpp`, `.js`/`.jsx`, or `.ts`/`.tsx` files, locate symbols and dependencies with:
+Before reading large `.rs`, `.wgsl`, `.glsl`/`.vert`/`.frag`/`.comp`, `.py`, `.cpp`/`.hpp`, `.js`/`.jsx`, `.ts`/`.tsx`, or `.zig` files, locate symbols and dependencies with:
 - `cairn explore "<query>"` (single-shot context pack: search + exact source + 1-hop callers/callees/includes, strictly line-budgeted)
 - `cairn find <query>` / `cairn outline <file>`
 - `cairn show <file:symbol>` (reads only the symbol's exact lines; prefer `file:symbol` over `#id`)
@@ -363,7 +366,7 @@ Before reading large `.rs`, `.wgsl`, `.py`, `.cpp`/`.hpp`, `.js`/`.jsx`, or `.ts
 ## Architecture
 
 - `src/model.rs` — normalized symbol, edge, and report types.
-- `src/extract/` — pluggable tree-sitter extractors (`rust.rs`, `wgsl.rs`, `python.rs`, `cpp.rs`, `js.rs`).
+- `src/extract/` — pluggable tree-sitter extractors (`rust.rs`, `wgsl.rs`, `glsl.rs`, `python.rs`, `cpp.rs`, `js.rs`, `zig.rs`).
 - `src/db.rs` — SQLite schema (`meta`, `files`, `symbols`, `edges`, `symbols_fts` FTS5) + cross-file edge resolver.
 - `src/scanner.rs` — `.gitignore`-aware incremental scanner (`ignore` crate).
 - `src/git.rs` — hardened `git diff` runner and unified-diff hunk parser.

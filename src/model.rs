@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "rs", "wgsl", "py", "pyi", "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h++", "h", "ipp",
-    "tpp", "inl", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx",
+    "tpp", "inl", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "zig", "glsl", "vert",
+    "frag", "comp", "geom", "tesc", "tese", "vsh", "fsh", "gsh", "rgen", "rmiss", "rchit", "rahit",
+    "rint", "rcall",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -10,10 +12,12 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 pub enum Language {
     Rust,
     Wgsl,
+    Glsl,
     Python,
     Cpp,
     JavaScript,
     TypeScript,
+    Zig,
 }
 
 impl Language {
@@ -21,10 +25,12 @@ impl Language {
         match self {
             Language::Rust => "rust",
             Language::Wgsl => "wgsl",
+            Language::Glsl => "glsl",
             Language::Python => "python",
             Language::Cpp => "cpp",
             Language::JavaScript => "javascript",
             Language::TypeScript => "typescript",
+            Language::Zig => "zig",
         }
     }
 
@@ -32,11 +38,16 @@ impl Language {
         match ext.to_ascii_lowercase().as_str() {
             "rs" => Some(Language::Rust),
             "wgsl" => Some(Language::Wgsl),
+            "glsl" | "vert" | "frag" | "comp" | "geom" | "tesc" | "tese" | "vsh" | "fsh"
+            | "gsh" | "rgen" | "rmiss" | "rchit" | "rahit" | "rint" | "rcall" => {
+                Some(Language::Glsl)
+            }
             "py" | "pyi" => Some(Language::Python),
             "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "h" | "ipp" | "tpp"
             | "inl" => Some(Language::Cpp),
             "js" | "mjs" | "cjs" | "jsx" => Some(Language::JavaScript),
             "ts" | "mts" | "cts" | "tsx" => Some(Language::TypeScript),
+            "zig" => Some(Language::Zig),
             _ => None,
         }
     }
@@ -45,10 +56,13 @@ impl Language {
         match s.to_ascii_lowercase().as_str() {
             "rs" | "rust" => Some(Language::Rust),
             "wgsl" | "shader" => Some(Language::Wgsl),
+            "glsl" | "vert" | "frag" | "comp" | "geom" | "tesc" | "tese" | "vsh" | "fsh"
+            | "gsh" => Some(Language::Glsl),
             "py" | "python" | "pyi" => Some(Language::Python),
             "cpp" | "c++" | "cxx" | "cc" | "hpp" | "hh" | "hxx" | "h" => Some(Language::Cpp),
             "js" | "javascript" | "mjs" | "cjs" | "jsx" => Some(Language::JavaScript),
             "ts" | "typescript" | "mts" | "cts" | "tsx" => Some(Language::TypeScript),
+            "zig" => Some(Language::Zig),
             _ => None,
         }
     }

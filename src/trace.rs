@@ -52,9 +52,11 @@ enum RealNode {
 enum LangGroup {
     Rust,
     Wgsl,
+    Glsl,
     Python,
     Cpp,
     JsTs,
+    Zig,
     Other,
 }
 
@@ -63,9 +65,11 @@ impl LangGroup {
         match lang {
             "rust" => LangGroup::Rust,
             "wgsl" => LangGroup::Wgsl,
+            "glsl" => LangGroup::Glsl,
             "python" => LangGroup::Python,
             "cpp" => LangGroup::Cpp,
             "javascript" | "typescript" => LangGroup::JsTs,
+            "zig" => LangGroup::Zig,
             _ => LangGroup::Other,
         }
     }
@@ -404,11 +408,12 @@ impl GraphData {
     fn build_pass1(&mut self, edges: &[CompactEdge], exact_only: bool) {
         let ctors_by_parent = self.index_constructors_by_parent();
         let ctors_by_qname = self.index_constructors_by_qname();
-        let wgsl_entries = self.index_wgsl_entries();
+        let shader_entries = self.index_shader_entries();
 
-        // Connect WGSL files forward to their shader stage entries (or all callables if a
-        // pure WGSL helper file has no stage entry point). Non-WGSL included files never fan out.
-        for (&fid, syms) in &wgsl_entries {
+        // Connect shader files forward to their stage entries (and pure WGSL helper files to
+        // their callables). GLSL helper files without `main()` do NOT fan out, so `#include`ing
+        // a shared GLSL library never invents false paths to unused helpers inside it.
+        for (&fid, syms) in &shader_entries {
             if let Some(file_nid) = self.real_id(RealNode::File(fid)) {
                 for &(sym_id, start_line) in syms {
                     if let Some(sym_nid) = self.real_id(RealNode::Sym(sym_id)) {
@@ -656,11 +661,11 @@ impl GraphData {
         map
     }
 
-    fn index_wgsl_entries(&self) -> HashMap<i64, Vec<(i64, u32)>> {
+    fn index_shader_entries(&self) -> HashMap<i64, Vec<(i64, u32)>> {
         let mut stages: HashMap<i64, Vec<(i64, u32)>> = HashMap::new();
-        let mut callables: HashMap<i64, Vec<(i64, u32)>> = HashMap::new();
+        let mut wgsl_callables: HashMap<i64, Vec<(i64, u32)>> = HashMap::new();
         for sym in &self.symbols {
-            if sym.language != "wgsl" || sym.is_declaration {
+            if !matches!(sym.language.as_str(), "wgsl" | "glsl") || sym.is_declaration {
                 continue;
             }
             if sym.kind == SymbolKind::ShaderStage {
@@ -668,14 +673,14 @@ impl GraphData {
                     .entry(sym.file_id)
                     .or_default()
                     .push((sym.id, sym.start_line));
-            } else if is_callable(sym.kind) {
-                callables
+            } else if sym.language == "wgsl" && is_callable(sym.kind) {
+                wgsl_callables
                     .entry(sym.file_id)
                     .or_default()
                     .push((sym.id, sym.start_line));
             }
         }
-        for (fid, list) in callables {
+        for (fid, list) in wgsl_callables {
             stages.entry(fid).or_insert(list);
         }
         stages
@@ -2664,5 +2669,77 @@ def py_entry(s):
         assert!(lib_db.contains("Path 1 (1 hop"), "src/lib.rs mod db:\n{lib_db}");
         let inline_db = trace("src/main.rs:db", "go");
         assert!(inline_db.contains("No path found"), "inline mod db:\n{inline_db}");
+    }
+
+    #[test]
+    fn cross_language_zig_embed_glsl_chain_and_no_false_helper_fanout() {
+        let repo = TempRepo::new("zig_glsl_trace");
+        repo.write(
+            "src/main.zig",
+            "const FRAG = @embedFile(\"../shaders/voxel.frag\");\n\
+             pub fn main() void {\n\
+                 const s = @embedFile(\"../shaders/voxel.frag\");\n\
+                 _ = s;\n\
+                 _ = FRAG;\n\
+             }\n",
+        );
+        repo.write(
+            "shaders/voxel.frag",
+            "#version 450\n\
+             #include \"noise.glsl\"\n\
+             void main() {\n\
+                 float v = fbm3d(vec3(1.0));\n\
+                 gl_FragColor = vec4(v);\n\
+             }\n",
+        );
+        repo.write(
+            "shaders/noise.glsl",
+            "#version 450\n\
+             float fbm3d(vec3 p) { return p.x; }\n\
+             float unused_noise(vec3 p) { return p.y; }\n",
+        );
+
+        let db = repo.index();
+        let ok = cmd_trace(
+            &db,
+            &repo.root,
+            "main.zig:main",
+            "noise.glsl:fbm3d",
+            TraceOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            ok.contains("shaders/voxel.frag")
+                && ok.contains("voxel.frag")
+                && ok.contains("fbm3d")
+                && ok.contains("Path 1"),
+            "expected zig -> voxel.frag -> main -> fbm3d:\n{ok}"
+        );
+
+        let ok_file = cmd_trace(
+            &db,
+            &repo.root,
+            "src/main.zig",
+            "noise.glsl:fbm3d",
+            TraceOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            ok_file.contains("Path 1") && ok_file.contains("shaders/voxel.frag"),
+            "expected file-level @embedFile trace:\n{ok_file}"
+        );
+
+        let none = cmd_trace(
+            &db,
+            &repo.root,
+            "main.zig:main",
+            "noise.glsl:unused_noise",
+            TraceOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            none.contains("No path found"),
+            "must not invent false path to uncalled GLSL helper:\n{none}"
+        );
     }
 }

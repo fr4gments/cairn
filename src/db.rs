@@ -10,8 +10,8 @@ use crate::model::{
     HotspotSort, Language, SymbolKind, SymbolRecord,
 };
 
-const SCHEMA_VERSION: &str = "8";
-const SCHEMA_VERSION_NUM: u32 = 8;
+const SCHEMA_VERSION: &str = "9";
+const SCHEMA_VERSION_NUM: u32 = 9;
 
 /// Incoming edges of a symbol. The unary `+` keeps SQLite off the low-selectivity `kind` and
 /// `dst_symbol_id IS NULL` indexes: without it, each lookup reads most of the edges table
@@ -301,6 +301,16 @@ impl Database {
                 );
             }
         }
+        if has_files && current_version.as_deref() == Some("8") {
+            // v8 -> v9: adds Zig and GLSL languages without altering existing indexed symbols.
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SCHEMA_VERSION],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
         if has_files && matches!(current_version.as_deref(), Some("5") | Some("6") | Some("7")) {
             // v5/v6/v7 -> v8: link Rust `module::fn` calls now, and force Rust files to re-extract
             // on the next refresh so `std::`, inline-module, and turbofish (`f::<T>()`) calls get
@@ -508,6 +518,8 @@ impl Database {
                     let (name, qname, lang) = row?;
                     if lang == "rust" && !qname.contains("::") {
                         insert_rust_module_dirty_aliases(&mut dirty_symbol_names, old_path, &name);
+                    } else if lang == "zig" && !qname.contains("::") {
+                        insert_zig_module_dirty_aliases(&mut dirty_symbol_names, old_path, &name);
                     }
                     dirty_symbol_names.insert(name);
                     insert_qname_and_suffixes(&mut dirty_symbol_names, &qname);
@@ -537,6 +549,12 @@ impl Database {
                                 &u.path,
                                 &name,
                             );
+                        } else if lang == "zig" && !qname.contains("::") {
+                            insert_zig_module_dirty_aliases(
+                                &mut dirty_symbol_names,
+                                &u.path,
+                                &name,
+                            );
                         }
                         dirty_symbol_names.insert(name);
                         insert_qname_and_suffixes(&mut dirty_symbol_names, &qname);
@@ -545,6 +563,12 @@ impl Database {
                 for sym in &u.extracted.symbols {
                     if u.lang == Language::Rust && !sym.qualified_name.contains("::") {
                         insert_rust_module_dirty_aliases(
+                            &mut dirty_symbol_names,
+                            &u.path,
+                            &sym.name,
+                        );
+                    } else if u.lang == Language::Zig && !sym.qualified_name.contains("::") {
+                        insert_zig_module_dirty_aliases(
                             &mut dirty_symbol_names,
                             &u.path,
                             &sym.name,
@@ -952,6 +976,10 @@ impl Database {
             rust_module_name_for_path(&sym.file_path)
                 .map(|m| format!("{m}::{}", sym.name))
                 .unwrap_or_default()
+        } else if sym.language == "zig" && !sym.qualified_name.contains("::") {
+            zig_module_name_for_path(&sym.file_path)
+                .map(|m| format!("{m}::{}", sym.name))
+                .unwrap_or_default()
         } else {
             String::new()
         };
@@ -986,6 +1014,10 @@ impl Database {
             crate_alias = format!("crate::{name}");
             super_alias = format!("super::{name}");
             self_alias = format!("self::{name}");
+        } else if language == "zig" && !qualified_name.contains("::") {
+            if let Some(m) = zig_module_name_for_path(file_path) {
+                mod_alias = format!("{m}::{name}");
+            }
         }
         let mut stmt = self.conn.prepare(REMOVED_SYMBOL_EDGES_SQL)?;
         let rows = stmt.query_map(
@@ -2033,6 +2065,26 @@ fn resolve_js_ts_include(
     None
 }
 
+fn insert_zig_module_dirty_aliases(set: &mut HashSet<String>, path: &str, name: &str) {
+    if let Some(mod_name) = zig_module_name_for_path(path) {
+        set.insert(format!("{mod_name}::{name}"));
+    }
+}
+
+fn zig_module_name_for_path(path: &str) -> Option<&str> {
+    let cut = path.len().checked_sub(4)?;
+    if !path.get(cut..)?.eq_ignore_ascii_case(".zig") {
+        return None;
+    }
+    let no_ext = &path[..cut];
+    let file_stem = no_ext.rsplit('/').next().unwrap_or(no_ext);
+    if file_stem.is_empty() {
+        None
+    } else {
+        Some(file_stem)
+    }
+}
+
 fn insert_rust_module_dirty_aliases(set: &mut HashSet<String>, path: &str, name: &str) {
     if let Some(mod_name) = rust_module_name_for_path(path) {
         set.insert(format!("{mod_name}::{name}"));
@@ -2195,6 +2247,34 @@ where
             }
         }
     }
+    // 1b-zig. Zig file-module qualified calls (`chunk::flush`, `later::ping`).
+    if qual_cands.is_empty()
+        && src_lang == "zig"
+        && let Some((qual, tail)) = dst_name.rsplit_once("::")
+        && !qual.contains("::")
+        && let Some(cands) = by_name.get(tail)
+    {
+        let matched: Vec<&T> = cands
+            .iter()
+            .filter(|c| {
+                c.language() == "zig"
+                    && !c.qualified_name().contains("::")
+                    && zig_module_name_for_path(c.file_path()) == Some(qual)
+            })
+            .collect();
+        if !matched.is_empty() {
+            let effective = prefer_definitions(&matched);
+            if effective.len() == 1 {
+                return (Some(effective[0].id()), None, Confidence::Exact);
+            }
+            let src_top = top_dir(src_path);
+            let preferred = effective
+                .iter()
+                .find(|c| top_dir(c.file_path()) == src_top)
+                .unwrap_or(&effective[0]);
+            return (Some(preferred.id()), None, Confidence::Ambiguous);
+        }
+    }
     if !qual_cands.is_empty() {
         let effective = prefer_definitions(&qual_cands);
         if effective.len() == 1 {
@@ -2241,7 +2321,7 @@ where
 
     let effective = prefer_definitions(&same_lang);
     let src_dir = parent_dir(src_path);
-    if src_lang == "wgsl" {
+    if matches!(src_lang, "wgsl" | "glsl") {
         if effective.len() == 1 {
             return (Some(effective[0].id()), None, Confidence::Local);
         }
@@ -3334,7 +3414,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "8");
+        assert_eq!(ver, "9");
 
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
@@ -3379,7 +3459,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "8");
+        assert_eq!(ver, "9");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3417,7 +3497,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "8");
+        assert_eq!(ver, "9");
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
 
@@ -3458,7 +3538,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "8");
+        assert_eq!(ver, "9");
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
         assert_eq!(files["src/app.ts"].mtime_ns, 456);
@@ -3497,7 +3577,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "8");
+        assert_eq!(ver, "9");
     }
 
     #[test]
@@ -4107,5 +4187,165 @@ mod tests {
             PathBuf::from("/userprofile").join(".cache")
         );
         assert!(resolve_cache_base_from_vars(None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn migrates_v8_to_v9_in_place_preserving_symbols_and_mtime() {
+        let dir = std::env::temp_dir().join(format!("cairn-db-v8-v9-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("index.db");
+
+        {
+            let mut db = Database::open(&db_path).unwrap();
+            let f = ExtractedFile {
+                symbols: vec![make_sym(SymbolKind::Function, "keep_me", "keep_me", 1, 3)],
+                edges: vec![],
+            };
+            db.replace_file_data("src/lib.rs", Language::Rust, 123456, 42, 3, &f)
+                .unwrap();
+            db.set_meta("schema_version", "8").unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        let version: String = db
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "9");
+
+        let files = db.get_all_files().unwrap();
+        let rs = files.get("src/lib.rs").expect("existing file preserved");
+        assert_eq!(rs.mtime_ns, 123456);
+        assert_eq!(rs.size_bytes, 42);
+        let syms = db.find_symbols_by_name("keep_me", None).unwrap();
+        assert_eq!(syms.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_zig_module_calls_and_glsl_includes_full_and_incremental() {
+        let dir = std::env::temp_dir().join(format!("cairn-zig-glsl-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+
+        std::fs::write(
+            dir.join("src/chunk.zig"),
+            "pub fn flush() void {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/main.zig"),
+            "const ch = @import(\"chunk.zig\");\n\
+             const S = @embedFile(\"../shaders/voxel.frag\");\n\
+             pub fn main() void {\n\
+                 _ = S;\n\
+                 ch.flush();\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("shaders/noise.glsl"),
+            "#version 450\nfloat fbm3d(vec3 p) { return p.x; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("shaders/voxel.frag"),
+            "#version 450\n\
+             #include \"noise.glsl\"\n\
+             void main() {\n\
+                 float v = fbm3d(vec3(0.0));\n\
+                 gl_FragColor = vec4(v);\n\
+             }\n",
+        )
+        .unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        crate::scanner::scan_repo(&dir, &mut db, false).unwrap();
+
+        let flush_sym = db
+            .find_symbols_by_name("flush", Some("src/chunk.zig"))
+            .unwrap();
+        assert_eq!(flush_sym.len(), 1);
+        let flush_callers = db.incoming_edges_for_symbol(&flush_sym[0]).unwrap();
+        assert!(
+            flush_callers
+                .iter()
+                .any(|e| e.src_file_path == "src/main.zig" && e.confidence == Confidence::Exact),
+            "expected exact Zig module caller: {flush_callers:?}"
+        );
+
+        let fbm_sym = db
+            .find_symbols_by_name("fbm3d", Some("shaders/noise.glsl"))
+            .unwrap();
+        assert_eq!(fbm_sym.len(), 1);
+        let fbm_callers = db.incoming_edges_for_symbol(&fbm_sym[0]).unwrap();
+        assert!(
+            fbm_callers.iter().any(|e| {
+                e.src_file_path == "shaders/voxel.frag"
+                    && matches!(e.confidence, Confidence::Local | Confidence::Exact)
+            }),
+            "expected GLSL cross-file caller: {fbm_callers:?}"
+        );
+
+        let noise_file = db.find_files_matching("shaders/noise.glsl").unwrap();
+        let noise_incs = db.incoming_includes_for_file(noise_file[0].id).unwrap();
+        assert!(
+            noise_incs
+                .iter()
+                .any(|e| e.src_file_path == "shaders/voxel.frag"),
+            "expected #include edge to noise.glsl: {noise_incs:?}"
+        );
+
+        // Incremental refresh: add a second Zig file with `chunk.zig` replaced/updated.
+        std::fs::write(
+            dir.join("src/chunk.zig"),
+            "pub fn flush() void {}\npub fn rebuild() void {}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/other.zig"), "pub fn extra() void {}\n").unwrap();
+        std::fs::write(dir.join("src/a.zig"), "pub fn a() void {}\n").unwrap();
+        std::fs::write(dir.join("src/b.zig"), "pub fn b() void {}\n").unwrap();
+        std::fs::write(dir.join("src/c.zig"), "pub fn c() void {}\n").unwrap();
+        crate::scanner::scan_repo(&dir, &mut db, false).unwrap();
+
+        std::fs::write(
+            dir.join("src/main.zig"),
+            "const ch = @import(\"chunk.zig\");\n\
+             const S = @embedFile(\"../shaders/voxel.frag\");\n\
+             pub fn main() void {\n\
+                 _ = S;\n\
+                 ch.flush();\n\
+                 ch.rebuild();\n\
+             }\n",
+        )
+        .unwrap();
+        // Force mtime advance on fast filesystems by writing a tiny content diff.
+        crate::scanner::scan_repo(&dir, &mut db, false).unwrap();
+        let rebuild_sym = db
+            .find_symbols_by_name("rebuild", Some("src/chunk.zig"))
+            .unwrap();
+        let rebuild_callers = db.incoming_edges_for_symbol(&rebuild_sym[0]).unwrap();
+        assert!(
+            rebuild_callers
+                .iter()
+                .any(|e| e.src_file_path == "src/main.zig" && e.confidence == Confidence::Exact),
+            "expected incremental exact Zig module caller: {rebuild_callers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zig_module_name_handles_multibyte_paths_safely() {
+        assert_eq!(zig_module_name_for_path("aé€"), None);
+        assert_eq!(zig_module_name_for_path("src/é.zig"), Some("é"));
+        assert_eq!(zig_module_name_for_path(".zig"), None);
     }
 }

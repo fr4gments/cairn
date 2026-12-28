@@ -187,7 +187,7 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
             let q = req_str(args, "query")?;
             let lang = match args.get("lang").and_then(|v| v.as_str()) {
                 Some(s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, glsl, python, cpp, js, ts, or zig)")
                 })?),
                 None => None,
             };
@@ -258,7 +258,7 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
         "cairn_hotspots" => {
             let lang = match args.get("lang").and_then(|v| v.as_str()) {
                 Some(s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, glsl, python, cpp, js, ts, or zig)")
                 })?),
                 None => None,
             };
@@ -279,7 +279,7 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
             let q = req_str(args, "query")?;
             let lang = match args.get("lang").and_then(|v| v.as_str()) {
                 Some(s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, glsl, python, cpp, js, ts, or zig)")
                 })?),
                 None => None,
             };
@@ -322,7 +322,7 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
             let lang = match args.get("lang") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, glsl, python, cpp, js, ts, or zig)")
                 })?),
                 Some(_) => anyhow::bail!("'lang' must be a string"),
             };
@@ -418,7 +418,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search query." },
-                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python, cpp, javascript, typescript)." },
+                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, glsl, python, cpp, javascript, typescript, zig)." },
                     "kind": { "type": "string", "description": "Optional symbol kind filter (fn, method, struct, shader, ...)." },
                     "limit": { "type": "integer", "description": "Max results (default 25)." }
                 },
@@ -439,7 +439,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "cairn_callers",
-            "description": "Find incoming callers (and Rust include_str! links for WGSL files) of a symbol.",
+            "description": "Find incoming callers (and Rust include_str!, Zig @embedFile, or C++/GLSL #include links for shader files) of a symbol.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -495,7 +495,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python, cpp, javascript, typescript)." },
+                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, glsl, python, cpp, javascript, typescript, zig)." },
                     "by": { "type": "string", "description": "Sort key: score, fan-in, fan-out, or size (default score)." },
                     "limit": { "type": "integer", "description": "Max symbols to return (default 15, max 200)." }
                 }
@@ -508,7 +508,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search query or target (file:symbol, #id)." },
-                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python, cpp, javascript, typescript)." },
+                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, glsl, python, cpp, javascript, typescript, zig)." },
                     "max_symbols": { "type": "integer", "description": "Max symbols to expand with source (default 3, max 8)." },
                     "max_lines": { "type": "integer", "description": "Strict total output line budget (default 140, range 20..=500)." }
                 },
@@ -528,7 +528,7 @@ fn tool_definitions() -> Value {
                             { "type": "array", "items": { "type": "string" } }
                         ]
                     },
-                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, python, cpp, javascript, typescript)." },
+                    "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, glsl, python, cpp, javascript, typescript, zig)." },
                     "include_exported": { "type": "boolean", "description": "Include public/exported symbols with 0 internal references (default false)." },
                     "limit": { "type": "integer", "description": "Max symbols to emit (default 40, max 500)." }
                 }

@@ -26,9 +26,11 @@ enum NodeRef {
 enum LangGroup {
     Rust,
     Wgsl,
+    Glsl,
     Python,
     Cpp,
     JsTs,
+    Zig,
     Other,
 }
 
@@ -37,9 +39,11 @@ impl LangGroup {
         match lang {
             "rust" => LangGroup::Rust,
             "wgsl" => LangGroup::Wgsl,
+            "glsl" => LangGroup::Glsl,
             "python" => LangGroup::Python,
             "cpp" => LangGroup::Cpp,
             "javascript" | "typescript" => LangGroup::JsTs,
+            "zig" => LangGroup::Zig,
             _ => LangGroup::Other,
         }
     }
@@ -304,7 +308,7 @@ impl DeadIndex {
                 is_callable,
             ));
 
-            if sym.language == "rust"
+            if matches!(sym.language.as_str(), "rust" | "zig")
                 && matches!(sym.kind, SymbolKind::Struct | SymbolKind::Enum)
                 && !sym.signature.starts_with("pub ")
             {
@@ -416,6 +420,11 @@ impl DeadIndex {
     }
 
     fn enclosing_callable(&self, sym: &SymbolRecord) -> Option<&SymbolRecord> {
+        // Zig generic types are functions returning a struct (`fn List(comptime T: type) type`):
+        // their methods are type members reachable from anywhere, not local functions.
+        if sym.language == "zig" && sym.kind == SymbolKind::Method {
+            return None;
+        }
         let mut cur_parent = sym.parent_id;
         let mut hops = 0usize;
         while let Some(pid) = cur_parent {
@@ -615,6 +624,42 @@ impl DeadIndex {
                 }
                 (false, false)
             }
+            "zig" => {
+                if sym.signature.starts_with("test ") || sym.signature.starts_with("pub test ") {
+                    return (true, true);
+                }
+                if sym.signature.starts_with("export ")
+                    || sym.signature.starts_with("pub export ")
+                    || sym.signature.starts_with("extern ")
+                    || sym.signature.starts_with("pub extern ")
+                {
+                    return (true, false);
+                }
+                if sym.name == "build"
+                    && (sym.file_path == "build.zig" || sym.file_path.ends_with("/build.zig"))
+                {
+                    return (true, false);
+                }
+                if sym.kind == SymbolKind::Method
+                    && matches!(
+                        sym.name.as_str(),
+                        "format"
+                            | "jsonParse"
+                            | "jsonParseFromValue"
+                            | "jsonStringify"
+                            // `std.HashMap` / `std.ArrayHashMap` contexts
+                            | "hash"
+                            | "eql"
+                    )
+                {
+                    return (true, false);
+                }
+                // Root overrides called by the standard library.
+                if sym.name == "panic" && sym.signature.starts_with("pub ") {
+                    return (true, false);
+                }
+                (false, false)
+            }
             _ => (false, false),
         }
     }
@@ -675,7 +720,26 @@ impl DeadIndex {
                         || self.cpp_decl_qnames.contains(&sym.qualified_name)
                         || self.cpp_decl_names.contains(&sym.name))
             }
-            "wgsl" => false,
+            "zig" => {
+                if !sym.signature.starts_with("pub ") || is_zig_binary_file(&sym.file_path) {
+                    return false;
+                }
+                if sym.kind == SymbolKind::Method
+                    && let Some(pid) = sym.parent_id
+                    && let Some(&pidx) = self.sym_by_id.get(&pid)
+                {
+                    let parent = &self.symbols[pidx];
+                    if matches!(
+                        parent.kind,
+                        SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Function
+                    ) && !parent.signature.starts_with("pub ")
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            "wgsl" | "glsl" => false,
             _ => false,
         }
     }
@@ -1102,11 +1166,10 @@ pub fn cmd_dead(
                 if let Some(sids) = idx.syms_by_file.get(&fid) {
                     for &sidx in sids {
                         let sym = &idx.symbols[sidx];
-                        let is_implicit = (is_exempt[sidx]
-                            || sym.kind == SymbolKind::ShaderStage
-                            || sym.signature.starts_with("export default"))
-                            && !is_test_sym[sidx]
-                            && sym.name != "main";
+                        let is_implicit = (sym.kind == SymbolKind::ShaderStage
+                            || ((is_exempt[sidx] || sym.signature.starts_with("export default"))
+                                && sym.name != "main"))
+                            && !is_test_sym[sidx];
                         if is_implicit {
                             rs.insert(sym.id);
                             let sn = NodeRef::Sym(sym.id);
@@ -1557,13 +1620,14 @@ fn scan_virtual_edges(
         .collect();
 
     let want_wgsl = wanted_langs.contains("wgsl");
+    let want_glsl = wanted_langs.contains("glsl");
     let mut file_ids: Vec<i64> = idx
         .files_by_id
         .values()
         .filter(|meta| {
             let fl = meta.language.as_str();
             wanted_langs.iter().any(|&wl| languages_compatible(fl, wl))
-                || (want_wgsl && fl == "rust")
+                || ((want_wgsl || want_glsl) && matches!(fl, "rust" | "cpp" | "zig"))
         })
         .map(|meta| meta.id)
         .collect();
@@ -1705,10 +1769,13 @@ fn scan_virtual_edges(
             if let Some(bucket) = top_buckets.get(&(file_lg, tok.ident.as_str())) {
                 apply_bucket(bucket);
             }
-            if file_lg == LangGroup::Rust
-                && let Some(bucket) = top_buckets.get(&(LangGroup::Wgsl, tok.ident.as_str()))
-            {
-                apply_bucket(bucket);
+            if matches!(file_lg, LangGroup::Rust | LangGroup::Cpp | LangGroup::Zig) {
+                if let Some(bucket) = top_buckets.get(&(LangGroup::Wgsl, tok.ident.as_str())) {
+                    apply_bucket(bucket);
+                }
+                if let Some(bucket) = top_buckets.get(&(LangGroup::Glsl, tok.ident.as_str())) {
+                    apply_bucket(bucket);
+                }
             }
 
             // Nested local candidates can only be rescued inside their enclosing callable,
@@ -1831,6 +1898,7 @@ fn tree_sitter_language(lang: &str, path: &str) -> Option<tree_sitter::Language>
     match lang {
         "rust" => Some(tree_sitter_rust::LANGUAGE.into()),
         "wgsl" => Some(tree_sitter_wgsl_bevy::LANGUAGE.into()),
+        "glsl" => Some(tree_sitter_glsl::LANGUAGE_GLSL.into()),
         "python" => Some(tree_sitter_python::LANGUAGE.into()),
         "cpp" => Some(tree_sitter_cpp::LANGUAGE.into()),
         "javascript" => Some(tree_sitter_javascript::LANGUAGE.into()),
@@ -1844,6 +1912,7 @@ fn tree_sitter_language(lang: &str, path: &str) -> Option<tree_sitter::Language>
                 Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
             }
         }
+        "zig" => Some(tree_sitter_zig::LANGUAGE.into()),
         _ => None,
     }
 }
@@ -2306,6 +2375,7 @@ fn is_test_file(path: &str) -> bool {
         "_test.cxx",
         "_test.js",
         "_test.ts",
+        "_test.zig",
         ".test.js",
         ".test.jsx",
         ".test.mjs",
@@ -2331,6 +2401,13 @@ fn is_rust_binary_file(path: &str) -> bool {
         || has_dir_segment(path, "bin")
 }
 
+fn is_zig_binary_file(path: &str) -> bool {
+    path == "main.zig"
+        || path.ends_with("/main.zig")
+        || path == "build.zig"
+        || path.ends_with("/build.zig")
+}
+
 fn is_cpp_header(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [".h", ".hpp", ".hh", ".hxx", ".h++", ".ipp", ".tpp", ".inl"]
@@ -2348,7 +2425,14 @@ fn is_special_or_entry_file(path: &str) -> bool {
     let fname = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     matches!(
         fname.as_str(),
-        "lib.rs" | "mod.rs" | "build.rs" | "__init__.py" | "__main__.py" | "setup.py"
+        "lib.rs"
+            | "mod.rs"
+            | "build.rs"
+            | "__init__.py"
+            | "__main__.py"
+            | "setup.py"
+            | "build.zig"
+            | "root.zig"
     ) || fname.starts_with("main.")
         || fname.starts_with("index.")
         || fname.contains(".config.")
@@ -3046,6 +3130,156 @@ export function boot() { return customAlias(); }
         assert!(
             elapsed.as_secs_f64() < 1.5,
             "single-line rust file took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn zig_and_glsl_voxel_orphan_and_reachability() {
+        let repo = TempRepo::new("zig_glsl_voxel");
+        repo.write(
+            "build.zig",
+            "pub fn build(b: *std.Build) void {\n    _ = b;\n}\n",
+        );
+        repo.write(
+            "src/chunk.zig",
+            "pub fn mesh_chunk() void {}\n\
+             fn dead_chunk_helper() void {}\n\
+             fn only_tested() void {}\n\
+             pub const Voxel = struct {\n\
+                 pub fn format(self: Voxel) void { _ = self; }\n\
+             };\n\
+             test \"only tested\" {\n\
+                 only_tested();\n\
+             }\n",
+        );
+        repo.write(
+            "src/main.zig",
+            "const chunk = @import(\"chunk.zig\");\n\
+             const voxel_frag = @embedFile(\"../shaders/voxel.frag\");\n\
+             pub export fn plugin_entry() void {}\n\
+             fn dead_main_helper() void {}\n\
+             pub fn main() void {\n\
+                 _ = voxel_frag;\n\
+                 chunk.mesh_chunk();\n\
+             }\n",
+        );
+        repo.write(
+            "shaders/noise.glsl",
+            "#version 450\n\
+             float fbm3d(vec3 p) { return p.x; }\n\
+             float unused_noise(vec3 p) { return p.y; }\n",
+        );
+        repo.write(
+            "shaders/voxel.frag",
+            "#version 450\n\
+             #include \"noise.glsl\"\n\
+             void main() {\n\
+                 float v = fbm3d(vec3(1.0));\n\
+                 gl_FragColor = vec4(v);\n\
+             }\n",
+        );
+
+        let db = repo.index();
+
+        let out_orphan = cmd_dead(&db, &repo.root, &[], None, false, 50).unwrap();
+        for exempt in ["build", "plugin_entry", "format", "only_tested"] {
+            assert!(
+                !out_orphan.contains(exempt),
+                "{exempt} should not be flagged in orphan mode:\n{out_orphan}"
+            );
+        }
+        assert!(
+            out_orphan.contains("dead_chunk_helper"),
+            "expected dead_chunk_helper:\n{out_orphan}"
+        );
+        assert!(
+            out_orphan.contains("dead_main_helper"),
+            "expected dead_main_helper:\n{out_orphan}"
+        );
+        assert!(
+            out_orphan.contains("unused_noise"),
+            "expected unused_noise:\n{out_orphan}"
+        );
+        assert!(
+            !out_orphan.contains("fbm3d"),
+            "fbm3d called by voxel.frag main() must stay alive:\n{out_orphan}"
+        );
+
+        let out_from = cmd_dead(
+            &db,
+            &repo.root,
+            &["src/main.zig".to_string()],
+            None,
+            false,
+            50,
+        )
+        .unwrap();
+        assert!(
+            !out_from.contains("fbm3d"),
+            "GLSL main() reached via @embedFile must keep fbm3d alive:\n{out_from}"
+        );
+        assert!(
+            out_from.contains("unused_noise"),
+            "expected unused_noise unreachable under --from:\n{out_from}"
+        );
+        assert!(
+            out_from.contains("only_tested"),
+            "test-only helper should be unreachable under --from:\n{out_from}"
+        );
+        assert!(
+            out_from.contains("dead_chunk_helper"),
+            "expected dead_chunk_helper unreachable under --from:\n{out_from}"
+        );
+    }
+
+    #[test]
+    fn zig_generic_methods_hashmap_context_and_panic_override() {
+        let repo = TempRepo::new("zig_generic_exempts");
+        repo.write(
+            "src/list.zig",
+            "pub fn List(comptime T: type) type {\n\
+                 return struct {\n\
+                     item: T,\n\
+                     pub fn append(self: *@This()) void {\n\
+                         self.internal_used();\n\
+                     }\n\
+                     fn internal_used(self: *@This()) void { _ = self; }\n\
+                     fn internal_unused(self: *@This()) void { _ = self; }\n\
+                 };\n\
+             }\n\
+             pub const Ctx = struct {\n\
+                 pub fn hash(self: Ctx, k: u64) u64 { _ = self; return k; }\n\
+                 pub fn eql(self: Ctx, a: u64, b: u64) bool { _ = self; return a == b; }\n\
+             };\n\
+             pub fn panic(msg: []const u8) noreturn {\n\
+                 _ = msg;\n\
+                 while (true) {}\n\
+             }\n",
+        );
+        repo.write(
+            "src/use_list.zig",
+            "pub fn trigger(p: anytype) void {\n\
+                 p.internal_used();\n\
+             }\n",
+        );
+
+        let db = repo.index();
+        let out_orphan = cmd_dead(&db, &repo.root, &[], None, false, 50).unwrap();
+        for alive_or_exempt in ["append", "internal_used", "hash", "eql", "panic"] {
+            assert!(
+                !out_orphan.contains(alive_or_exempt),
+                "{alive_or_exempt} should not be flagged in orphan mode:\n{out_orphan}"
+            );
+        }
+        assert!(
+            out_orphan.contains("internal_unused"),
+            "unused method inside generic struct should still be flagged:\n{out_orphan}"
+        );
+
+        let out_with_exp = cmd_dead(&db, &repo.root, &[], None, true, 50).unwrap();
+        assert!(
+            out_with_exp.contains("append"),
+            "pub method on pub generic type should be reported as [exported] with --include-exported:\n{out_with_exp}"
         );
     }
 }

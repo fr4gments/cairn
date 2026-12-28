@@ -1,8 +1,10 @@
 pub mod cpp;
+pub mod glsl;
 pub mod js;
 pub mod python;
 pub mod rust;
 pub mod wgsl;
+pub mod zig;
 
 use std::time::{Duration, Instant};
 
@@ -86,10 +88,12 @@ pub fn extract_file(language: Language, source: &str) -> Result<ExtractedFile> {
     match language {
         Language::Rust => rust::RustExtractor.extract(source),
         Language::Wgsl => wgsl::WgslExtractor.extract(source),
+        Language::Glsl => glsl::GlslExtractor.extract(source),
         Language::Python => python::PythonExtractor.extract(source),
         Language::Cpp => cpp::CppExtractor.extract(source),
         Language::JavaScript => js::JavaScriptExtractor.extract(source),
         Language::TypeScript => js::TypeScriptExtractor.extract(source),
+        Language::Zig => zig::ZigExtractor.extract(source),
     }
 }
 

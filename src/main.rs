@@ -124,7 +124,7 @@ enum Command {
         /// Entry symbol(s) or file(s) for reachability tree-shaking (repeatable: --from main)
         #[arg(long = "from")]
         from: Vec<String>,
-        /// Filter output by language (rust, wgsl, python, cpp, js, or ts)
+        /// Filter output by language (rust, wgsl, glsl, python, cpp, js, ts, or zig)
         #[arg(long)]
         lang: Option<String>,
         /// Include public/exported symbols with 0 internal references
@@ -223,7 +223,7 @@ fn main() -> Result<()> {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
             let lang_filter = match lang {
                 Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, glsl, python, cpp, js, ts, or zig)")
                 })?),
                 None => None,
             };
@@ -289,7 +289,7 @@ fn main() -> Result<()> {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
             let lang_filter = match lang {
                 Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, glsl, python, cpp, js, ts, or zig)")
                 })?),
                 None => None,
             };
@@ -309,7 +309,7 @@ fn main() -> Result<()> {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
             let lang_filter = match lang {
                 Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, glsl, python, cpp, js, ts, or zig)")
                 })?),
                 None => None,
             };
@@ -327,7 +327,7 @@ fn main() -> Result<()> {
             maybe_refresh(&repo_root, &mut db, !cli.no_refresh)?;
             let lang_filter = match lang {
                 Some(ref s) => Some(Language::from_str_loose(s).ok_or_else(|| {
-                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, python, cpp, js, or ts)")
+                    anyhow::anyhow!("unknown language '{s}' (expected rust, wgsl, glsl, python, cpp, js, ts, or zig)")
                 })?),
                 None => None,
             };
