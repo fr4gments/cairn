@@ -5,6 +5,7 @@ pub mod git;
 pub mod mcp;
 pub mod mcp_config;
 pub mod model;
+mod python_modules;
 pub mod query;
 pub mod scanner;
 pub mod trace;

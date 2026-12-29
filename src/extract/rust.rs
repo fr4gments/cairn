@@ -512,6 +512,7 @@ impl<'a> WalkCtx<'a> {
                 dst_name,
                 kind,
                 line,
+                receiver: None,
             });
         }
     }

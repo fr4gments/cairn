@@ -113,7 +113,7 @@ fn confidence_rank(c: Confidence) -> u8 {
         Confidence::Exact => 0,
         Confidence::Local => 1,
         Confidence::Ambiguous => 2,
-        Confidence::Unresolved => 3,
+        Confidence::Unresolved | Confidence::External => 3,
     }
 }
 
@@ -567,7 +567,9 @@ impl GraphData {
             if !matches!(e.kind, EdgeKind::Calls | EdgeKind::ReadsUniform) {
                 continue;
             }
-            if !(e.confidence == Confidence::Ambiguous || e.dst_symbol_id.is_none()) {
+            if e.confidence == Confidence::External
+                || !(e.confidence == Confidence::Ambiguous || e.dst_symbol_id.is_none())
+            {
                 continue;
             }
             if e.dst_name.is_empty() {
@@ -2129,12 +2131,14 @@ export function caller() {
                     dst_name: a_name,
                     kind: EdgeKind::Calls,
                     line: 2,
+                    receiver: None,
                 });
                 edges.push(ExtractedEdge {
                     src_symbol_index: Some(0),
                     dst_name: b_name,
                     kind: EdgeKind::Calls,
                     line: 2,
+                    receiver: None,
                 });
             } else {
                 let prev_a = a_idx - 2;
@@ -2145,12 +2149,14 @@ export function caller() {
                         dst_name: a_name.clone(),
                         kind: EdgeKind::Calls,
                         line: level * 4 + 1,
+                        receiver: None,
                     });
                     edges.push(ExtractedEdge {
                         src_symbol_index: Some(prev),
                         dst_name: b_name.clone(),
                         kind: EdgeKind::Calls,
                         line: level * 4 + 1,
+                        receiver: None,
                     });
                 }
             }
@@ -2163,12 +2169,14 @@ export function caller() {
             dst_name: "end".to_string(),
             kind: EdgeKind::Calls,
             line: 190,
+            receiver: None,
         });
         edges.push(ExtractedEdge {
             src_symbol_index: Some(end_idx - 1),
             dst_name: "end".to_string(),
             kind: EdgeKind::Calls,
             line: 191,
+            receiver: None,
         });
 
         db.apply_scan_batch(
@@ -2234,6 +2242,7 @@ export function caller() {
                     dst_name: "dup".to_string(),
                     kind: EdgeKind::Calls,
                     line: 2,
+                    receiver: None,
                 }],
             },
         });
@@ -2249,6 +2258,7 @@ export function caller() {
                     dst_name: "needle".to_string(),
                     kind: EdgeKind::Calls,
                     line: i + 1,
+                    receiver: None,
                 });
             }
         }
@@ -2475,6 +2485,7 @@ mod h2 {
                 dst_name: name,
                 kind: EdgeKind::Calls,
                 line: 10 + i as u32,
+                receiver: None,
             });
         }
         syms.push(ExtractedSymbol {
@@ -2504,6 +2515,7 @@ mod h2 {
             dst_name: "goal".to_string(),
             kind: EdgeKind::Calls,
             line: 4,
+            receiver: None,
         });
 
         let mut db = Database::open_in_memory().unwrap();

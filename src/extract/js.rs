@@ -1171,6 +1171,7 @@ impl<'a> JsCollector<'a> {
                 dst_name,
                 kind,
                 line,
+                receiver: None,
             });
         }
     }

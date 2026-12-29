@@ -706,6 +706,7 @@ impl<'a> CppCollector<'a> {
                 dst_name,
                 kind,
                 line,
+                receiver: None,
             });
         }
     }

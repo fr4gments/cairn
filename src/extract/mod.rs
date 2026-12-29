@@ -2,6 +2,7 @@ pub mod cpp;
 pub mod glsl;
 pub mod js;
 pub mod python;
+mod python_scope;
 pub mod rust;
 pub mod wgsl;
 pub mod zig;

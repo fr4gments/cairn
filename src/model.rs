@@ -175,6 +175,8 @@ pub enum Confidence {
     Local,
     Ambiguous,
     Unresolved,
+    /// The call goes to a module that is not in the repository: never link it by name.
+    External,
 }
 
 impl Confidence {
@@ -184,6 +186,7 @@ impl Confidence {
             Confidence::Local => "local",
             Confidence::Ambiguous => "ambiguous",
             Confidence::Unresolved => "unresolved",
+            Confidence::External => "external",
         }
     }
 
@@ -192,6 +195,7 @@ impl Confidence {
             "exact" => Confidence::Exact,
             "local" => Confidence::Local,
             "ambiguous" => Confidence::Ambiguous,
+            "external" => Confidence::External,
             _ => Confidence::Unresolved,
         }
     }
@@ -232,6 +236,13 @@ pub struct ExtractedEdge {
     pub kind: EdgeKind,
     /// 1-based line number where the reference occurs
     pub line: u32,
+    /// What the call is made on, when the name alone is not enough to link it (Python only):
+    /// - `?`: an object whose type is unknown (`obj.at()`), or a variable (`callback()`);
+    /// - `@Motion`: a class of the same file (`Motion.at()`);
+    /// - `numpy.add`, `.motion`: an import path (`np.add.at()`), several being separated by `|`
+    ///   (`try: import a as x` / `except ImportError: import b as x`). A bare name defined
+    ///   nowhere in the file comes from `builtins`, or from the modules imported with `*`.
+    pub receiver: Option<String>,
 }
 
 /// Stored symbol row returned by DB queries.

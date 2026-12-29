@@ -9,9 +9,10 @@ use crate::model::{
     Confidence, EdgeKind, EdgeRecord, ExtractedFile, FileHotspotRecord, FileMeta, HotspotRecord,
     HotspotSort, Language, SymbolKind, SymbolRecord,
 };
+use crate::python_modules::{PythonModules, is_inside};
 
-const SCHEMA_VERSION: &str = "9";
-const SCHEMA_VERSION_NUM: u32 = 9;
+const SCHEMA_VERSION: &str = "10";
+const SCHEMA_VERSION_NUM: u32 = 10;
 
 /// Incoming edges of a symbol. The unary `+` keeps SQLite off the low-selectivity `kind` and
 /// `dst_symbol_id IS NULL` indexes: without it, each lookup reads most of the edges table
@@ -30,11 +31,13 @@ const INCOMING_EDGES_SQL: &str = "SELECT e.id, sf.path, e.src_symbol_id, ss.qual
              OR (sf.language IN ('javascript', 'typescript')
                  AND ?3 IN ('javascript', 'typescript')))
         AND +e.kind IN ('calls', 'reads_uniform')
+        AND e.confidence != 'external'
         AND (+e.dst_symbol_id IS NULL OR e.confidence = 'ambiguous'))
  ORDER BY sf.path ASC, e.line ASC";
 
 /// Edges that called a symbol which no longer exists: unresolved or ambiguous ones, plus
-/// (`?8 = 1`) those now linked by name to a homonym in another file.
+/// (`?8 = 1`) those now linked by name to a homonym in another file. An ambiguous call with a
+/// receiver is of the second kind: its link is a guess made from the name.
 const REMOVED_SYMBOL_EDGES_SQL: &str = "SELECT e.id, sf.path, e.src_symbol_id, ss.qualified_name,
         e.dst_symbol_id, dsf.path, ds.qualified_name,
         e.dst_name, e.kind, e.line, e.confidence
@@ -49,12 +52,18 @@ const REMOVED_SYMBOL_EDGES_SQL: &str = "SELECT e.id, sf.path, e.src_symbol_id, s
             AND ?3 IN ('javascript', 'typescript')))
    AND ((?8 = 0
          AND e.dst_name IN (?1, ?2, ?4, ?5, ?6, ?7, 'super::' || ?6)
-         AND (+e.dst_symbol_id IS NULL OR e.confidence = 'ambiguous'))
+         AND e.confidence != 'external'
+         AND (+e.dst_symbol_id IS NULL
+              OR (e.confidence = 'ambiguous' AND e.receiver IS NULL)))
         OR (?8 = 1
             AND e.dst_name IN (?1, ?2, ?4)
-            AND e.confidence = 'exact'
+            AND (e.confidence = 'exact'
+                 OR (e.confidence = 'ambiguous' AND e.receiver IS NOT NULL))
             AND +e.dst_symbol_id IS NOT NULL))
  ORDER BY sf.path ASC, e.line ASC";
+
+/// Calls made on an imported module (see `ExtractedEdge::receiver`).
+const IMPORT_RECEIVER_SQL: &str = "receiver IS NOT NULL AND substr(receiver, 1, 1) NOT IN ('?', '@')";
 
 /// Deepest `super::super::...` chain resolved to a module file.
 const MAX_SUPER_LEVELS: usize = 4;
@@ -301,7 +310,20 @@ impl Database {
                 );
             }
         }
-        if has_files && current_version.as_deref() == Some("8") {
+        if has_files
+            && matches!(
+                current_version.as_deref(),
+                Some("2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+            )
+        {
+            // v9 -> v10: Python calls remember what they are made on, so Python files must be
+            // re-extracted on the next refresh.
+            if !table_has_column(&tx, "edges", "receiver")? {
+                tx.execute_batch("ALTER TABLE edges ADD COLUMN receiver TEXT;")?;
+            }
+            tx.execute("UPDATE files SET mtime_ns = -1 WHERE language = 'python'", [])?;
+        }
+        if has_files && matches!(current_version.as_deref(), Some("8") | Some("9")) {
             // v8 -> v9: adds Zig and GLSL languages without altering existing indexed symbols.
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
@@ -398,7 +420,8 @@ impl Database {
                  dst_name TEXT NOT NULL,
                  kind TEXT NOT NULL,
                  line INTEGER NOT NULL,
-                 confidence TEXT NOT NULL
+                 confidence TEXT NOT NULL,
+                 receiver TEXT
              );
 
              CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
@@ -496,6 +519,9 @@ impl Database {
         let mut dirty_symbol_names: HashSet<String> = HashSet::new();
         let mut lookup_names: HashSet<String> = HashSet::new();
         let mut had_path_changes = !removed.is_empty();
+        let mut had_python_path_changes = removed
+            .iter()
+            .any(|p| p.ends_with(".py") || p.ends_with(".pyi"));
 
         if use_incremental {
             let mut exists_stmt = tx.prepare("SELECT 1 FROM files WHERE path = ?1")?;
@@ -533,6 +559,7 @@ impl Database {
                     .is_some();
                 if !exists {
                     had_path_changes = true;
+                    had_python_path_changes |= u.lang == Language::Python;
                 } else {
                     let rows = sym_stmt.query_map(params![u.path], |r| {
                         Ok((
@@ -614,6 +641,7 @@ impl Database {
                 &dirty_symbol_names,
                 &lookup_names,
                 had_path_changes,
+                had_python_path_changes,
             )?;
         } else {
             resolve_edges_in_tx(&tx)?;
@@ -1396,8 +1424,8 @@ fn replace_file_in_tx(
 
     {
         let mut ins_edge = tx.prepare(
-            "INSERT INTO edges(src_file_id, src_symbol_id, dst_symbol_id, dst_file_id, dst_name, kind, line, confidence)
-             VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, 'unresolved')",
+            "INSERT INTO edges(src_file_id, src_symbol_id, dst_symbol_id, dst_file_id, dst_name, kind, line, confidence, receiver)
+             VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, 'unresolved', ?6)",
         )?;
         for edge in &extracted.edges {
             let src_symbol_id = edge
@@ -1409,6 +1437,7 @@ fn replace_file_in_tx(
                 edge.dst_name,
                 edge.kind.as_str(),
                 edge.line,
+                edge.receiver,
             ])?;
         }
     }
@@ -1421,6 +1450,7 @@ struct EdgeToResolve {
     src_file_id: i64,
     dst_name: String,
     kind: EdgeKind,
+    receiver: Option<String>,
     old_sym: Option<i64>,
     old_file: Option<i64>,
     old_conf: Confidence,
@@ -1431,6 +1461,7 @@ fn resolve_single_edge(
     file_info_by_id: &HashMap<i64, (String, String)>,
     file_by_path: &HashMap<String, i64>,
     suffix_index: &HashMap<String, Option<i64>>,
+    python_modules: &PythonModules,
     by_qualified: &HashMap<String, Vec<SymLookupEntry>>,
     by_name: &HashMap<String, Vec<SymLookupEntry>>,
 ) -> Option<(Option<i64>, Option<i64>, Confidence)> {
@@ -1467,14 +1498,30 @@ fn resolve_single_edge(
                 }
             }
         }
-        EdgeKind::Calls | EdgeKind::ReadsUniform => resolve_callable(
-            edge.src_file_id,
-            src_path,
-            src_lang,
-            &edge.dst_name,
-            by_qualified,
-            by_name,
-        ),
+        EdgeKind::Calls | EdgeKind::ReadsUniform => {
+            let by_name_only = resolve_callable(
+                edge.src_file_id,
+                src_path,
+                src_lang,
+                &edge.dst_name,
+                by_qualified,
+                by_name,
+            );
+            match edge.receiver.as_deref() {
+                None => by_name_only,
+                Some(receiver) => {
+                    let homonyms = by_name.get(&edge.dst_name).map_or(&[][..], Vec::as_slice);
+                    resolve_python_receiver(
+                        edge,
+                        receiver,
+                        src_path,
+                        python_modules,
+                        homonyms,
+                        by_name_only,
+                    )
+                }
+            }
+        }
         EdgeKind::Imports | EdgeKind::UsesType => {
             if edge.kind == EdgeKind::Imports
                 && matches!(src_lang.as_str(), "javascript" | "typescript")
@@ -1498,6 +1545,87 @@ fn resolve_single_edge(
     };
 
     Some(resolved)
+}
+
+fn is_import_receiver(receiver: &str) -> bool {
+    !receiver.starts_with(['?', '@'])
+}
+
+/// Links a Python call using what it is made on (see `ExtractedEdge::receiver`). `by_name_only`
+/// is the link its name alone would give: kept as a guess when the receiver proves nothing.
+fn resolve_python_receiver(
+    edge: &EdgeToResolve,
+    receiver: &str,
+    src_path: &str,
+    modules: &PythonModules,
+    homonyms: &[SymLookupEntry],
+    by_name_only: (Option<i64>, Option<i64>, Confidence),
+) -> (Option<i64>, Option<i64>, Confidence) {
+    let guess = match by_name_only {
+        (Some(id), file, _) => (Some(id), file, Confidence::Ambiguous),
+        unresolved => unresolved,
+    };
+    // Symbols called `name`, or `Owner::name` when the call goes through a class.
+    let named = |owner: Option<&str>| -> Vec<&SymLookupEntry> {
+        let qualified = owner.map(|o| format!("{o}::{}", edge.dst_name));
+        let wanted = qualified.as_deref().unwrap_or(&edge.dst_name);
+        homonyms
+            .iter()
+            .filter(|s| s.language == "python" && s.qualified_name == wanted)
+            .collect()
+    };
+    let link = |found: &[&SymLookupEntry]| match found {
+        [] => None,
+        [only] => Some((Some(only.id), None, Confidence::Exact)),
+        [first, ..] => Some((Some(first.id), None, Confidence::Ambiguous)),
+    };
+
+    if let Some(class) = receiver.strip_prefix('@') {
+        let mut found = named(Some(class));
+        found.retain(|s| s.file_id == edge.src_file_id);
+        return link(&found).unwrap_or(guess);
+    }
+    if !is_import_receiver(receiver) {
+        return guess;
+    }
+
+    let resolve_import = |import: &str| {
+        let Some(target) = modules.locate(import, src_path) else {
+            return (None, None, Confidence::External);
+        };
+        if !target.certain {
+            return guess;
+        }
+        let found = named(target.owner);
+        for file in target.files {
+            let here: Vec<_> = found.iter().copied().filter(|s| s.file_id == *file).collect();
+            if let Some(linked) = link(&here) {
+                return linked;
+            }
+        }
+        // `from pkg import Motion`, when `pkg/__init__.py` takes it from `pkg/motion.py`.
+        if let Some(dir) = &target.package_dir {
+            let below: Vec<_> = found
+                .iter()
+                .copied()
+                .filter(|s| is_inside(&s.file_path, dir))
+                .collect();
+            if let Some(linked) = link(&below) {
+                return linked;
+            }
+        }
+        guess
+    };
+    receiver
+        .split('|')
+        .map(resolve_import)
+        .min_by_key(|(_, _, confidence)| match confidence {
+            Confidence::Exact | Confidence::Local => 0,
+            Confidence::Ambiguous => 1,
+            Confidence::Unresolved => 2,
+            Confidence::External => 3,
+        })
+        .unwrap_or(guess)
 }
 
 fn load_all_files_maps(
@@ -1569,6 +1697,7 @@ fn resolve_edges_incremental_in_tx(
     dirty_symbol_names: &HashSet<String>,
     lookup_names: &HashSet<String>,
     had_path_changes: bool,
+    had_python_path_changes: bool,
 ) -> Result<()> {
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _cairn_updated_files (file_id INTEGER PRIMARY KEY);
@@ -1597,10 +1726,21 @@ fn resolve_edges_incremental_in_tx(
             ins.execute(params![name])?;
         }
     }
+    if had_python_path_changes {
+        // An import may now lead inside or outside the repository: re-link the calls made on it.
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO _cairn_lookup_names(name)
+                 SELECT dst_name FROM edges WHERE {IMPORT_RECEIVER_SQL}"
+            ),
+            [],
+        )?;
+    }
 
     let mut seen_edge_ids: HashSet<i64> = HashSet::new();
     let mut affected_edges: Vec<EdgeToResolve> = Vec::new();
     let mut has_include_edges = false;
+    let mut has_import_receivers = false;
 
     let mut push_edge_rows = |sql: &str| -> Result<()> {
         let mut stmt = tx.prepare(sql)?;
@@ -1613,20 +1753,24 @@ fn resolve_edges_incremental_in_tx(
                 row.get::<_, Option<i64>>(4)?,
                 row.get::<_, Option<i64>>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
             ))
         })?;
         for row in rows {
-            let (id, src_file_id, dst_name, kind_str, old_sym, old_file, old_conf_str) = row?;
+            let (id, src_file_id, dst_name, kind_str, old_sym, old_file, old_conf_str, receiver) =
+                row?;
             if seen_edge_ids.insert(id) {
                 let kind = EdgeKind::from_str_db(&kind_str);
                 if kind == EdgeKind::IncludesFile {
                     has_include_edges = true;
                 }
+                has_import_receivers |= receiver.as_deref().is_some_and(is_import_receiver);
                 affected_edges.push(EdgeToResolve {
                     id,
                     src_file_id,
                     dst_name,
                     kind,
+                    receiver,
                     old_sym,
                     old_file,
                     old_conf: Confidence::from_str_db(&old_conf_str),
@@ -1638,21 +1782,21 @@ fn resolve_edges_incremental_in_tx(
 
     if !updated_file_ids.is_empty() {
         push_edge_rows(
-            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence
+            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence, receiver
              FROM edges
              WHERE src_file_id IN (SELECT file_id FROM _cairn_updated_files)",
         )?;
     }
     if !dirty_symbol_names.is_empty() {
         push_edge_rows(
-            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence
+            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence, receiver
              FROM edges
              WHERE dst_name IN (SELECT name FROM _cairn_dirty_syms)",
         )?;
     }
     if had_path_changes {
         push_edge_rows(
-            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence
+            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence, receiver
              FROM edges
              WHERE kind = 'includes_file'",
         )?;
@@ -1660,14 +1804,23 @@ fn resolve_edges_incremental_in_tx(
         // Re-link any include edge whose target file row was replaced (ON DELETE SET NULL),
         // without re-evaluating permanently unresolved external/generated headers.
         push_edge_rows(
-            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence
+            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence, receiver
              FROM edges
              WHERE kind = 'includes_file' AND dst_file_id IS NULL AND confidence != 'unresolved'",
         )?;
     }
 
+    if had_python_path_changes {
+        push_edge_rows(&format!(
+            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence, receiver
+             FROM edges
+             WHERE {IMPORT_RECEIVER_SQL}"
+        ))?;
+    }
+
     if !affected_edges.is_empty() {
-        let (file_by_path, file_info_by_id, suffix_index) = if has_include_edges {
+        let needs_all_files = has_include_edges || has_import_receivers;
+        let (file_by_path, file_info_by_id, suffix_index) = if needs_all_files {
             load_all_files_maps(tx)?
         } else {
             let mut info: HashMap<i64, (String, String)> = HashMap::new();
@@ -1685,10 +1838,12 @@ fn resolve_edges_incremental_in_tx(
             }
             (HashMap::new(), info, HashMap::new())
         };
+        let python_modules =
+            PythonModules::build(file_by_path.iter().map(|(p, &id)| (p.as_str(), id)));
 
         let mut by_qualified: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
         let mut by_name: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
-        if !lookup_names.is_empty() {
+        if !lookup_names.is_empty() || had_python_path_changes {
             let mut stmt = tx.prepare(
                 "SELECT s.id, s.file_id, f.path, f.language, s.name, s.qualified_name, s.is_declaration
                  FROM symbols s
@@ -1742,6 +1897,7 @@ fn resolve_edges_incremental_in_tx(
                 &file_info_by_id,
                 &file_by_path,
                 &suffix_index,
+                &python_modules,
                 &by_qualified,
                 &by_name,
             ) && (new_sym, new_file, new_conf) != (edge.old_sym, edge.old_file, edge.old_conf)
@@ -1761,6 +1917,7 @@ fn resolve_edges_incremental_in_tx(
 
 fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
     let (file_by_path, file_info_by_id, suffix_index) = load_all_files_maps(tx)?;
+    let python_modules = PythonModules::build(file_by_path.iter().map(|(p, &id)| (p.as_str(), id)));
 
     let mut by_qualified: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
     let mut by_name: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
@@ -1809,7 +1966,8 @@ fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
     let mut updates: Vec<(i64, Option<i64>, Option<i64>, Confidence)> = Vec::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence FROM edges",
+            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence, receiver
+             FROM edges",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -1820,16 +1978,27 @@ fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
                 row.get::<_, Option<i64>>(4)?,
                 row.get::<_, Option<i64>>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
             ))
         })?;
 
         for row in rows {
-            let (edge_id, src_file_id, dst_name, kind_str, old_sym, old_file, old_conf_str) = row?;
+            let (
+                edge_id,
+                src_file_id,
+                dst_name,
+                kind_str,
+                old_sym,
+                old_file,
+                old_conf_str,
+                receiver,
+            ) = row?;
             let edge = EdgeToResolve {
                 id: edge_id,
                 src_file_id,
                 dst_name,
                 kind: EdgeKind::from_str_db(&kind_str),
+                receiver,
                 old_sym,
                 old_file,
                 old_conf: Confidence::from_str_db(&old_conf_str),
@@ -1839,6 +2008,7 @@ fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
                 &file_info_by_id,
                 &file_by_path,
                 &suffix_index,
+                &python_modules,
                 &by_qualified,
                 &by_name,
             ) && (new_sym, new_file, new_conf) != (edge.old_sym, edge.old_file, edge.old_conf)
@@ -2504,6 +2674,7 @@ mod tests {
                 dst_name: "../shaders/main.wgsl".to_string(),
                 kind: EdgeKind::IncludesFile,
                 line: 4,
+                receiver: None,
             }],
         };
         let wgsl_common = ExtractedFile {
@@ -2533,12 +2704,14 @@ mod tests {
                     dst_name: "painted_incidence".to_string(),
                     kind: EdgeKind::Calls,
                     line: 8,
+                    receiver: None,
                 },
                 ExtractedEdge {
                     src_symbol_index: Some(0),
                     dst_name: "wgsl_helper".to_string(),
                     kind: EdgeKind::Calls,
                     line: 9,
+                    receiver: None,
                 },
             ],
         };
@@ -2611,12 +2784,14 @@ mod tests {
                     dst_name: "Bar::update".to_string(),
                     kind: EdgeKind::Calls,
                     line: 10,
+                    receiver: None,
                 },
                 ExtractedEdge {
                     src_symbol_index: Some(3),
                     dst_name: "update".to_string(),
                     kind: EdgeKind::Calls,
                     line: 15,
+                    receiver: None,
                 },
             ],
         };
@@ -2680,6 +2855,7 @@ mod tests {
                 dst_name: "compute_total".to_string(),
                 kind: EdgeKind::Calls,
                 line: 2,
+                receiver: None,
             }],
         };
         db.apply_scan_batch(
@@ -2941,6 +3117,7 @@ mod tests {
                         },
                         kind: EdgeKind::Calls,
                         line: 2,
+                        receiver: None,
                     }],
                 },
             });
@@ -2969,6 +3146,7 @@ mod tests {
                     dst_name: "../shaders/fx.wgsl".to_string(),
                     kind: EdgeKind::IncludesFile,
                     line: 2,
+                    receiver: None,
                 }],
             },
         });
@@ -3017,6 +3195,7 @@ mod tests {
                     dst_name: "shared".to_string(),
                     kind: EdgeKind::Calls,
                     line: 2,
+                    receiver: None,
                 }],
             },
         };
@@ -3292,6 +3471,7 @@ mod tests {
                         dst_name: (*inc).to_string(),
                         kind: EdgeKind::IncludesFile,
                         line: i as u32 + 1,
+                        receiver: None,
                     })
                     .collect(),
             },
@@ -3414,12 +3594,12 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "9");
+        assert_eq!(ver, "10");
 
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
         assert_eq!(files["src/a.cpp"].mtime_ns, -1);
-        assert_eq!(files["src/app.py"].mtime_ns, 789);
+        assert_eq!(files["src/app.py"].mtime_ns, -1);
 
         // Ensure `is_declaration` column exists and is readable.
         let has_col: i64 = db
@@ -3459,7 +3639,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "9");
+        assert_eq!(ver, "10");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3497,7 +3677,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "9");
+        assert_eq!(ver, "10");
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
 
@@ -3538,7 +3718,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "9");
+        assert_eq!(ver, "10");
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
         assert_eq!(files["src/app.ts"].mtime_ns, 456);
@@ -3577,7 +3757,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "9");
+        assert_eq!(ver, "10");
     }
 
     #[test]
@@ -3690,36 +3870,42 @@ mod tests {
                         dst_name: "legacySum".to_string(),
                         kind: EdgeKind::Calls,
                         line: 5,
+                        receiver: None,
                     },
                     ExtractedEdge {
                         src_symbol_index: Some(0),
                         dst_name: "formatVal".to_string(),
                         kind: EdgeKind::Calls,
                         line: 6,
+                        receiver: None,
                     },
                     ExtractedEdge {
                         src_symbol_index: None,
                         dst_name: "./utils".to_string(),
                         kind: EdgeKind::IncludesFile,
                         line: 1,
+                        receiver: None,
                     },
                     ExtractedEdge {
                         src_symbol_index: None,
                         dst_name: "./utils.js".to_string(),
                         kind: EdgeKind::IncludesFile,
                         line: 2,
+                        receiver: None,
                     },
                     ExtractedEdge {
                         src_symbol_index: None,
                         dst_name: "./components".to_string(),
                         kind: EdgeKind::IncludesFile,
                         line: 3,
+                        receiver: None,
                     },
                     ExtractedEdge {
                         src_symbol_index: None,
                         dst_name: "./nope".to_string(),
                         kind: EdgeKind::IncludesFile,
                         line: 4,
+                        receiver: None,
                     },
                 ],
             },
@@ -3807,24 +3993,28 @@ mod tests {
                         dst_name: ".".to_string(),
                         kind: EdgeKind::IncludesFile,
                         line: 1,
+                        receiver: None,
                     },
                     ExtractedEdge {
                         src_symbol_index: None,
                         dst_name: "./".to_string(),
                         kind: EdgeKind::IncludesFile,
                         line: 2,
+                        receiver: None,
                     },
                     ExtractedEdge {
                         src_symbol_index: None,
                         dst_name: "..".to_string(),
                         kind: EdgeKind::IncludesFile,
                         line: 3,
+                        receiver: None,
                     },
                     ExtractedEdge {
                         src_symbol_index: None,
                         dst_name: "debug".to_string(),
                         kind: EdgeKind::Imports,
                         line: 4,
+                        receiver: None,
                     },
                 ],
             },
@@ -3843,12 +4033,14 @@ mod tests {
                         dst_name: "..".to_string(),
                         kind: EdgeKind::IncludesFile,
                         line: 1,
+                        receiver: None,
                     },
                     ExtractedEdge {
                         src_symbol_index: None,
                         dst_name: "../".to_string(),
                         kind: EdgeKind::IncludesFile,
                         line: 2,
+                        receiver: None,
                     },
                 ],
             },
@@ -3984,18 +4176,21 @@ mod tests {
                         dst_name: "query::cmd_diff_impact".to_string(),
                         kind: EdgeKind::Calls,
                         line: 3,
+                        receiver: None,
                     },
                     ExtractedEdge {
                         src_symbol_index: Some(0),
                         dst_name: "extract::extract_file".to_string(),
                         kind: EdgeKind::Calls,
                         line: 4,
+                        receiver: None,
                     },
                     ExtractedEdge {
                         src_symbol_index: Some(0),
                         dst_name: "Foo::missing".to_string(),
                         kind: EdgeKind::Calls,
                         line: 5,
+                        receiver: None,
                     },
                 ],
             },
@@ -4216,7 +4411,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, "9");
+        assert_eq!(version, "10");
 
         let files = db.get_all_files().unwrap();
         let rs = files.get("src/lib.rs").expect("existing file preserved");
@@ -4224,6 +4419,146 @@ mod tests {
         assert_eq!(rs.size_bytes, 42);
         let syms = db.find_symbols_by_name("keep_me", None).unwrap();
         assert_eq!(syms.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `(file, line, callee, confidence, linked symbol)` of every call.
+    fn call_links(db: &Database) -> Vec<(String, u32, String, String, Option<String>)> {
+        let mut stmt = db
+            .conn
+            .prepare(
+                "SELECT f.path, e.line, e.dst_name, e.confidence, tf.path || ':' || s.qualified_name
+                 FROM edges e
+                 JOIN files f ON f.id = e.src_file_id
+                 LEFT JOIN symbols s ON s.id = e.dst_symbol_id
+                 LEFT JOIN files tf ON tf.id = s.file_id
+                 WHERE e.kind = 'calls'
+                 ORDER BY f.path, e.line, e.dst_name",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    const PY_MOTION: &str =
+        "class Motion:\n    def at(self, t):\n        return t\n\n    def compile(self):\n        pass\n\n\
+        def loads(s):\n    return s\n";
+    const PY_USE: &str = "import json\nimport numpy as np\nfrom pkg import Motion, motion\n\
+        def use(m, s):\n    np.add.at(s)\n    json.loads(s)\n    m.at(1)\n    Motion.at(m, 1)\n    \
+        motion.loads(s)\n    Motion()\n    motion.missing.at()\n    \
+        compile(s)\n\ndef call(at):\n    at(1)\n";
+
+    #[test]
+    fn python_calls_link_only_to_what_they_are_made_on() {
+        let dir = std::env::temp_dir().join(format!("cairn-py-recv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).unwrap();
+        write("pkg/__init__.py", "from .motion import Motion\n");
+        write("pkg/motion.py", PY_MOTION);
+        write("use.py", PY_USE);
+        // Enough unrelated files for the next scans to be incremental.
+        for i in 0..12 {
+            write(&format!("pkg/other_{i}.py"), &format!("def other_{i}():\n    return 1\n"));
+        }
+
+        let mut db = Database::open_in_memory().unwrap();
+        crate::scanner::scan_repo(&dir, &mut db, false).unwrap();
+        let link = |line, name: &str, confidence: &str, target: Option<&str>| {
+            (
+                "use.py".to_string(),
+                line,
+                name.to_string(),
+                confidence.to_string(),
+                target.map(str::to_string),
+            )
+        };
+        let at = Some("pkg/motion.py:Motion::at");
+        let initial = vec![
+            link(5, "at", "external", None),
+            link(6, "loads", "external", None),
+            link(7, "at", "ambiguous", at),
+            link(8, "at", "exact", at),
+            link(9, "loads", "exact", Some("pkg/motion.py:loads")),
+            link(10, "Motion", "exact", Some("pkg/motion.py:Motion")),
+            link(11, "at", "ambiguous", at),
+            // Bare names: a Python built-in, then a parameter.
+            link(12, "compile", "external", None),
+            link(15, "at", "ambiguous", at),
+        ];
+        assert_eq!(call_links(&db), initial);
+
+        // External calls are not listed as callers, even as unresolved ones.
+        let callers = |db: &Database, name: &str| -> Vec<u32> {
+            let sym = db.find_symbols_by_name(name, Some("pkg/motion.py")).unwrap();
+            db.incoming_edges_for_symbol(&sym[0]).unwrap().iter().map(|e| e.line).collect()
+        };
+        assert_eq!(callers(&db, "at"), vec![7, 8, 11, 15]);
+        assert!(callers(&db, "compile").is_empty());
+        assert_eq!(callers(&db, "loads"), vec![9]);
+
+        // A module of the same name appears in the project, then goes away.
+        write("json.py", "def loads(s):\n    return s\n");
+        crate::scanner::scan_repo(&dir, &mut db, false).unwrap();
+        let shadowed = call_links(&db);
+        assert_eq!(shadowed[1], link(6, "loads", "exact", Some("json.py:loads")));
+        assert_eq!(shadowed[4], link(9, "loads", "exact", Some("pkg/motion.py:loads")));
+        db.resolve_edges().unwrap();
+        assert_eq!(call_links(&db), shadowed);
+
+        // The new module does not define the name: the call is no longer external, only a guess.
+        write("json.py", "def dumps(s):\n    return s  # changed\n");
+        crate::scanner::scan_repo(&dir, &mut db, false).unwrap();
+        let guessed = call_links(&db);
+        assert_eq!(guessed[1], link(6, "loads", "ambiguous", Some("pkg/motion.py:loads")));
+        db.resolve_edges().unwrap();
+        assert_eq!(call_links(&db), guessed);
+
+        std::fs::remove_file(dir.join("json.py")).unwrap();
+        crate::scanner::scan_repo(&dir, &mut db, false).unwrap();
+        assert_eq!(call_links(&db), initial);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrating_v9_to_v10_relinks_python_calls_on_next_scan() {
+        let dir = std::env::temp_dir().join(format!("cairn-mig-v9-v10-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("pkg")).unwrap();
+        std::fs::write(repo.join("pkg/motion.py"), PY_MOTION).unwrap();
+        std::fs::write(repo.join("use.py"), PY_USE).unwrap();
+        std::fs::write(repo.join("lib.rs"), "pub fn keep() {}\n").unwrap();
+        let db_path = dir.join("v9.db");
+        let rust_mtime = {
+            let mut db = Database::open(&db_path).unwrap();
+            crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
+            // What v9 stored: no receiver, and a link made from the name alone.
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE edges DROP COLUMN receiver;
+                     UPDATE edges SET confidence = 'exact',
+                         dst_symbol_id = (SELECT id FROM symbols WHERE qualified_name = 'Motion::at')
+                     WHERE dst_name = 'at';
+                     UPDATE meta SET value = '9' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+            db.get_all_files().unwrap()["lib.rs"].mtime_ns
+        };
+
+        let mut db = Database::open(&db_path).unwrap();
+        assert!(schema_is_current(&db.conn).unwrap());
+        let files = db.get_all_files().unwrap();
+        assert_eq!(files["use.py"].mtime_ns, -1);
+        assert_eq!(files["lib.rs"].mtime_ns, rust_mtime);
+
+        crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
+        let links = call_links(&db);
+        assert_eq!((links[0].1, links[0].3.as_str()), (5, "external"), "{links:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

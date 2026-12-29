@@ -4,6 +4,7 @@ use std::rc::Rc;
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
+use crate::extract::python_scope::Scopes;
 use crate::extract::{LanguageExtractor, parse_with_timeout, truncate_name};
 use crate::model::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, Language, SymbolKind};
 
@@ -24,6 +25,7 @@ impl LanguageExtractor for PythonExtractor {
 
         let mut collector = PythonCollector {
             source,
+            scopes: Scopes::collect(tree.root_node(), source),
             file: ExtractedFile::default(),
             seen_edges: HashSet::new(),
         };
@@ -32,7 +34,7 @@ impl LanguageExtractor for PythonExtractor {
     }
 }
 
-const MAX_AST_DEPTH: usize = 256;
+pub(super) const MAX_AST_DEPTH: usize = 256;
 
 struct WalkFrame<'tree> {
     node: Node<'tree>,
@@ -40,14 +42,20 @@ struct WalkFrame<'tree> {
     current_class: Option<Rc<str>>,
     enclosing_callable_index: Option<usize>,
     decorated_node: Option<Node<'tree>>,
+    /// Index into `PythonCollector::scopes` of the enclosing function (0 for the module).
+    scope: usize,
     depth: usize,
     leading_doc: String,
 }
 
+/// Caller, kind, callee, line and receiver.
+type EdgeKey = (Option<usize>, EdgeKind, String, u32, Option<String>);
+
 struct PythonCollector<'a> {
     source: &'a str,
+    scopes: Scopes,
     file: ExtractedFile,
-    seen_edges: HashSet<(Option<usize>, EdgeKind, String, u32)>,
+    seen_edges: HashSet<EdgeKey>,
 }
 
 impl<'a> PythonCollector<'a> {
@@ -60,6 +68,7 @@ impl<'a> PythonCollector<'a> {
             current_class: None,
             enclosing_callable_index: None,
             decorated_node: None,
+            scope: 0,
             depth: 0,
             leading_doc: String::new(),
         }];
@@ -70,6 +79,7 @@ impl<'a> PythonCollector<'a> {
             let current_class = frame.current_class;
             let enclosing_callable_index = frame.enclosing_callable_index;
             let decorated_node = frame.decorated_node;
+            let scope = frame.scope;
             let depth = frame.depth;
             let leading_doc = frame.leading_doc;
 
@@ -88,6 +98,7 @@ impl<'a> PythonCollector<'a> {
                             current_class,
                             enclosing_callable_index,
                             decorated_node: Some(node),
+                            scope,
                             depth: depth + 1,
                             leading_doc,
                         });
@@ -124,6 +135,7 @@ impl<'a> PythonCollector<'a> {
                                 current_class: Some(Rc::from(truncate_name(&name))),
                                 enclosing_callable_index: None,
                                 decorated_node: None,
+                                scope,
                                 depth: depth + 1,
                                 leading_doc: String::new(),
                             });
@@ -169,6 +181,7 @@ impl<'a> PythonCollector<'a> {
                                 current_class,
                                 enclosing_callable_index: Some(idx),
                                 decorated_node: None,
+                                scope: self.scopes.of_function(node, scope),
                                 depth: depth + 1,
                                 leading_doc: String::new(),
                             });
@@ -201,31 +214,44 @@ impl<'a> PythonCollector<'a> {
                     if let Some(func_node) = node.child_by_field_name("function") {
                         let line = node.start_position().row as u32 + 1;
                         let src = enclosing_callable_index.or(parent_symbol_index);
+                        let in_class_body =
+                            enclosing_callable_index.is_none() && current_class.is_some();
 
                         match func_node.kind() {
                             "identifier" => {
                                 if let Some(name) = self.node_text(func_node)
                                     && !is_noisy_call(&name)
                                 {
-                                    self.push_edge(src, name, EdgeKind::Calls, line);
+                                    let (dst, receiver) =
+                                        self.scopes.bare_call(scope, &name, in_class_body);
+                                    self.push_edge(src, dst, EdgeKind::Calls, line, receiver);
                                 }
                             }
                             "attribute" => {
                                 if let Some(attr) = func_node.child_by_field_name("attribute")
                                     && let Some(attr_name) = self.node_text(attr)
                                 {
-                                    let obj_name = func_node
-                                        .child_by_field_name("object")
-                                        .and_then(|o| self.node_text(o));
-                                    let dst = match (obj_name.as_deref(), current_class.as_deref())
-                                    {
-                                        (Some("self" | "cls"), Some(cls)) => {
-                                            format!("{cls}::{attr_name}")
-                                        }
-                                        _ => attr_name.clone(),
-                                    };
+                                    let obj = func_node.child_by_field_name("object");
+                                    let obj_name = obj.and_then(|o| self.node_text(o));
+                                    let (dst, receiver) =
+                                        match (obj_name.as_deref(), current_class.as_deref()) {
+                                            (Some("self" | "cls"), Some(cls)) => {
+                                                (format!("{cls}::{attr_name}"), None)
+                                            }
+                                            _ => (
+                                                attr_name.clone(),
+                                                obj.map(|o| {
+                                                    self.scopes.receiver(
+                                                        scope,
+                                                        o,
+                                                        self.source,
+                                                        in_class_body,
+                                                    )
+                                                }),
+                                            ),
+                                        };
                                     if !is_noisy_call(&attr_name) && !is_noisy_call(&dst) {
-                                        self.push_edge(src, dst, EdgeKind::Calls, line);
+                                        self.push_edge(src, dst, EdgeKind::Calls, line, receiver);
                                     }
                                 }
                             }
@@ -239,7 +265,7 @@ impl<'a> PythonCollector<'a> {
                         if !cleaned.is_empty() {
                             let line = node.start_position().row as u32 + 1;
                             let src = enclosing_callable_index.or(parent_symbol_index);
-                            self.push_edge(src, cleaned, EdgeKind::Imports, line);
+                            self.push_edge(src, cleaned, EdgeKind::Imports, line, None);
                         }
                     }
                     continue;
@@ -268,6 +294,7 @@ impl<'a> PythonCollector<'a> {
                     current_class: current_class.clone(),
                     enclosing_callable_index,
                     decorated_node: None,
+                    scope,
                     depth: depth + 1,
                     leading_doc: child_doc,
                 });
@@ -311,14 +338,16 @@ impl<'a> PythonCollector<'a> {
         dst_name: String,
         kind: EdgeKind,
         line: u32,
+        receiver: Option<String>,
     ) {
-        let key = (src_symbol_index, kind, dst_name.clone(), line);
+        let key = (src_symbol_index, kind, dst_name.clone(), line, receiver.clone());
         if self.seen_edges.insert(key) {
             self.file.edges.push(ExtractedEdge {
                 src_symbol_index,
                 dst_name,
                 kind,
                 line,
+                receiver,
             });
         }
     }
@@ -329,7 +358,7 @@ impl<'a> PythonCollector<'a> {
     }
 }
 
-fn is_constant_name(name: &str) -> bool {
+pub(super) fn is_constant_name(name: &str) -> bool {
     let mut has_alpha = false;
     for ch in name.chars() {
         if ch.is_ascii_uppercase() {
@@ -648,6 +677,117 @@ class Simulation:
         assert!(extracted.edges.iter().any(|e| {
             e.kind == EdgeKind::Imports && e.dst_name == "from dataclasses import dataclass"
         }));
+    }
+
+    /// `(line, callee, receiver)` of every call, in source order.
+    fn calls(src: &str) -> Vec<(u32, String, Option<String>)> {
+        let extracted = PythonExtractor.extract(src).expect("extract should succeed");
+        extracted
+            .edges
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| (e.line, e.dst_name, e.receiver))
+            .collect()
+    }
+
+    #[test]
+    fn calls_remember_the_import_or_object_they_are_made_on() {
+        let src = r#"
+import os.path, numpy as np
+from pkg.motion import Motion, loads as read
+from . import motion
+class Local:
+    def at(self): pass
+    def go(self, other):
+        self.at()
+        other.at()
+        self.child.at()
+        np.add.at()
+        os.path.exists()
+        Motion.at()
+        read()
+        motion.loads()
+        Local.at()
+        np.zeros(3).at()
+        plain()
+"#;
+        let expected = [
+            (8, "Local::at", None),
+            (9, "at", Some("?")),
+            (10, "at", Some("?")),
+            (11, "at", Some("numpy.add")),
+            (12, "exists", Some("os.path")),
+            (13, "at", Some("pkg.motion.Motion")),
+            (14, "loads", Some("pkg.motion")),
+            (15, "loads", Some(".motion")),
+            (16, "at", Some("@Local")),
+            (17, "at", Some("?")),
+            (17, "zeros", Some("numpy")),
+            (18, "plain", Some("builtins")),
+        ];
+        let got = calls(src);
+        let got: Vec<_> = got.iter().map(|(l, d, r)| (*l, d.as_str(), r.as_deref())).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn calls_follow_python_scopes_when_reading_imports() {
+        let receiver = |src: &str| calls(src).pop().expect("one call").2;
+        let is = |src: &str, expected: &str| assert_eq!(receiver(src).as_deref(), Some(expected), "{src}");
+
+        // A parameter or local variable hides the import, but only in its own function.
+        is("import motion\ndef f(motion):\n    motion.at()\n", "?");
+        is("import motion\ndef f(motion: X = 1):\n    motion.at()\n", "?");
+        is("import motion\ndef f():\n    motion = g\n    motion.at()\n", "?");
+        is("import motion\ndef f():\n    for i, motion in g:\n        motion.at()\n", "?");
+        is("import motion\ndef f():\n    with g as motion:\n        motion.at()\n", "?");
+        is("import motion\ndef f(motion): pass\ndef g():\n    motion.at()\n", "motion");
+        // Names of a class body are not visible from its methods.
+        is("import motion\nclass A:\n    motion = 1\n    def f(self):\n        motion.at()\n", "motion");
+        // Imports made inside a function, for itself or for everyone.
+        is("def f():\n    import numpy as np\n    np.add.at()\n", "numpy.add");
+        is("def f():\n    import numpy as np\ndef g():\n    np.add.at()\n", "builtins.np.add");
+        is("np = None\ndef f():\n    global np\n    import numpy as np\ndef g():\n    np.add.at()\n", "numpy.add");
+        // Optional dependencies.
+        is("try:\n    import numpy as np\nexcept ImportError:\n    np = None\nnp.add.at()\n", "numpy.add");
+        is("try:\n    import ujson as j\nexcept ImportError:\n    import json as j\nj.loads()\n", "ujson|json");
+        is("try:\n    from a import f\nexcept ImportError:\n    from b import f\nf()\n", "a|b");
+        // A bare call to a parameter or variable can reach anything.
+        is("def f(at):\n    at()\n", "?");
+        is("def f(g):\n    for at in g:\n        at()\n", "?");
+        is("def f(g):\n    match g:\n        case [at, 1]:\n            at()\n", "?");
+        is("def f():\n    global at\n    at = 1\ndef g():\n    at()\n", "?");
+        // A name defined nowhere is provided by Python, or by `import *`.
+        is("def f():\n    compile()\n", "builtins");
+        is("def f():\n    object.__new__()\n", "builtins.object");
+        is("from numpy import *\ndef f():\n    at()\n", "numpy");
+        is("from .a import *\nfrom b import *\ndef f():\n    at()\n", ".a|b");
+        // Functions, classes and constants of the file, and names of a class body, are linked by
+        // name.
+        for by_name in [
+            "def at(): pass\ndef f():\n    at()\n",
+            "class At: pass\ndef f():\n    At()\n",
+            "HANDLER = g\ndef f():\n    HANDLER()\n",
+            "class A:\n    def at(): pass\n    x = at()\n",
+        ] {
+            assert_eq!(receiver(by_name), None, "{by_name}");
+        }
+        // A local fallback keeps its link by name.
+        let compat = "try:\n    from math import cbrt\nexcept ImportError:\n    def cbrt(): pass\ncbrt()\n";
+        assert_eq!(receiver(compat), None);
+    }
+
+    #[test]
+    fn huge_import_paths_and_receivers_stay_small() {
+        let path = vec!["a"; 20_000].join(".");
+        let mut src = format!("import {path} as p\nimport q\n");
+        for _ in 0..2_000 {
+            src.push_str("p.at()\n");
+        }
+        src.push_str(&format!("q.{path}.at()\n"));
+        let got = calls(&src);
+        assert_eq!(got.len(), 2_001);
+        assert!(got.iter().all(|(_, _, r)| r.as_deref() == Some("?")), "{:?}", got.last());
     }
 
     #[test]

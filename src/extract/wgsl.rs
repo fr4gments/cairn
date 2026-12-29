@@ -238,6 +238,7 @@ fn walk_body_iterative(
                         dst_name: callee,
                         kind: EdgeKind::Calls,
                         line,
+                        receiver: None,
                     });
                 }
             }
@@ -252,6 +253,7 @@ fn walk_body_iterative(
                     dst_name: text,
                     kind: EdgeKind::ReadsUniform,
                     line: node.start_position().row as u32 + 1,
+                    receiver: None,
                 });
             }
         }

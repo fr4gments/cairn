@@ -2007,6 +2007,7 @@ mod tests {
                 dst_name: "helper".to_string(),
                 kind: EdgeKind::Calls,
                 line: 6,
+                receiver: None,
             }],
         };
         db.replace_file_data("src/main.rs", Language::Rust, 1, 50, 7, &file)
@@ -2174,18 +2175,21 @@ mod tests {
                     dst_name: "core_leaf".to_string(),
                     kind: EdgeKind::Calls,
                     line: 28,
+                    receiver: None,
                 },
                 ExtractedEdge {
                     src_symbol_index: Some(2),
                     dst_name: "core_leaf".to_string(),
                     kind: EdgeKind::Calls,
                     line: 29,
+                    receiver: None,
                 },
                 ExtractedEdge {
                     src_symbol_index: Some(3),
                     dst_name: "core_leaf".to_string(),
                     kind: EdgeKind::Calls,
                     line: 35,
+                    receiver: None,
                 },
                 // Self-recursion must not inflate fan_in or fan_out.
                 ExtractedEdge {
@@ -2193,6 +2197,7 @@ mod tests {
                     dst_name: "core_leaf".to_string(),
                     kind: EdgeKind::Calls,
                     line: 3,
+                    receiver: None,
                 },
                 // god_fn calls 4 distinct targets.
                 ExtractedEdge {
@@ -2200,24 +2205,28 @@ mod tests {
                     dst_name: "core_leaf".to_string(),
                     kind: EdgeKind::Calls,
                     line: 8,
+                    receiver: None,
                 },
                 ExtractedEdge {
                     src_symbol_index: Some(1),
                     dst_name: "caller_a".to_string(),
                     kind: EdgeKind::Calls,
                     line: 9,
+                    receiver: None,
                 },
                 ExtractedEdge {
                     src_symbol_index: Some(1),
                     dst_name: "caller_b".to_string(),
                     kind: EdgeKind::Calls,
                     line: 10,
+                    receiver: None,
                 },
                 ExtractedEdge {
                     src_symbol_index: Some(1),
                     dst_name: "external_fn".to_string(),
                     kind: EdgeKind::Calls,
                     line: 11,
+                    receiver: None,
                 },
             ],
         };
@@ -2474,6 +2483,7 @@ mod tests {
                 dst_name: "init".to_string(),
                 kind: EdgeKind::Calls,
                 line: base + 1,
+                receiver: None,
             });
         }
         // Plus one unique symbol called unambiguously once.
@@ -2493,6 +2503,7 @@ mod tests {
             dst_name: "unique_target".to_string(),
             kind: EdgeKind::Calls,
             line: 2,
+            receiver: None,
         });
         let callers_file = ExtractedFile {
             symbols: caller_syms,
@@ -2607,6 +2618,7 @@ mod tests {
                 dst_name: "close".to_string(),
                 kind: EdgeKind::Calls,
                 line: 2,
+                receiver: None,
             }],
         };
 

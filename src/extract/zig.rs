@@ -901,6 +901,7 @@ impl<'a> ZigCollector<'a> {
                 dst_name: dst,
                 kind,
                 line,
+                receiver: None,
             });
         }
     }

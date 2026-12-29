@@ -184,6 +184,7 @@ fn collect_declarations_iterative<'a>(
                                     dst_name: dst,
                                     kind: EdgeKind::IncludesFile,
                                     line,
+                                    receiver: None,
                                 });
                             }
                         }
@@ -652,6 +653,7 @@ fn walk_body_iterative(
                             dst_name: name,
                             kind: EdgeKind::Calls,
                             line,
+                            receiver: None,
                         });
                     }
                 }
@@ -694,6 +696,7 @@ fn walk_body_iterative(
                         dst_name: dst,
                         kind: EdgeKind::ReadsUniform,
                         line: node.start_position().row as u32 + 1,
+                        receiver: None,
                     });
                 }
             } else if let Some(block_name) = field_to_block.get(trimmed)
@@ -704,6 +707,7 @@ fn walk_body_iterative(
                     dst_name: block_name.clone(),
                     kind: EdgeKind::ReadsUniform,
                     line: node.start_position().row as u32 + 1,
+                    receiver: None,
                 });
             }
             continue;
