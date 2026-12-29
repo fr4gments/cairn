@@ -137,10 +137,10 @@ Download prebuilt archives from [GitHub Releases](https://github.com/fr4gments/c
 - **Windows**: `.zip` for `x86_64`
 - **Checksums**: verify downloads against `SHA256SUMS.txt` attached to each release.
 
-Example (Linux/macOS, `v0.9.0`):
+Example (Linux/macOS, `v0.9.1`):
 
 ```bash
-TAG="v0.9.0"
+TAG="v0.9.1"
 TARGET="x86_64-unknown-linux-musl" # or x86_64-unknown-linux-gnu, aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
 curl -fsSLO "https://github.com/fr4gments/cairn/releases/download/${TAG}/cairn-${TAG}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/fr4gments/cairn/releases/download/${TAG}/SHA256SUMS.txt"
