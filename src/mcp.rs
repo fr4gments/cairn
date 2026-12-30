@@ -573,7 +573,7 @@ mod tests {
                 end_line: 2,
                 is_declaration: false,
             }],
-            edges: vec![],
+            ..Default::default()
         };
         db.replace_file_data("src/lib.rs", Language::Rust, 1, 10, 2, &file)
             .unwrap();

@@ -2189,6 +2189,7 @@ export function caller() {
                 extracted: ExtractedFile {
                     symbols: syms,
                     edges,
+                    ..Default::default()
                 },
             }],
             &[],
@@ -2244,6 +2245,7 @@ export function caller() {
                     line: 2,
                     receiver: None,
                 }],
+                ..Default::default()
             },
         });
 
@@ -2272,6 +2274,7 @@ export function caller() {
             extracted: ExtractedFile {
                 symbols: syms,
                 edges,
+                ..Default::default()
             },
         });
 
@@ -2529,6 +2532,7 @@ mod h2 {
                 extracted: ExtractedFile {
                     symbols: syms,
                     edges,
+                    ..Default::default()
                 },
             }],
             &[],

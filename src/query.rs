@@ -2009,6 +2009,7 @@ mod tests {
                 line: 6,
                 receiver: None,
             }],
+            ..Default::default()
         };
         db.replace_file_data("src/main.rs", Language::Rust, 1, 50, 7, &file)
             .unwrap();
@@ -2060,6 +2061,7 @@ mod tests {
                 is_declaration: false,
             }],
             edges: vec![],
+            ..Default::default()
         };
         db.replace_file_data("../../etc/passwd", Language::Rust, 1, 10, 2, &make_evil("rel_escape"))
             .unwrap();
@@ -2089,6 +2091,7 @@ mod tests {
                 is_declaration: false,
             }],
             edges: vec![],
+            ..Default::default()
         };
         db.replace_file_data(evil_path, Language::Rust, 1, 10, 2, &file)
             .unwrap();
@@ -2229,6 +2232,7 @@ mod tests {
                     receiver: None,
                 },
             ],
+            ..Default::default()
         };
         let wgsl_file = ExtractedFile {
             symbols: vec![ExtractedSymbol {
@@ -2243,6 +2247,7 @@ mod tests {
                 is_declaration: false,
             }],
             edges: vec![],
+            ..Default::default()
         };
         db.replace_file_data("src/lib.rs", Language::Rust, 1, 500, 160, &rs_file)
             .unwrap();
@@ -2346,6 +2351,7 @@ mod tests {
                 is_declaration: false,
             }],
             edges: vec![],
+            ..Default::default()
         };
         db.replace_file_data("../outside.rs", Language::Rust, 1, 10, 2, &evil_file)
             .unwrap();
@@ -2371,6 +2377,7 @@ mod tests {
                 is_declaration: false,
             }],
             edges: vec![],
+            ..Default::default()
         };
         db2.replace_file_data("dirty.rs", Language::Rust, 1, 40, 4, &dirty_file)
             .unwrap();
@@ -2406,6 +2413,7 @@ mod tests {
                 is_declaration: false,
             }],
             edges: vec![],
+            ..Default::default()
         };
         db2.replace_file_data("sep.rs", Language::Rust, 1, 40, 3, &sep_file)
             .unwrap();
@@ -2433,6 +2441,7 @@ mod tests {
                     is_declaration: false,
                 }],
                 edges: vec![],
+                ..Default::default()
             };
             db2.replace_file_data("evil_link.rs", Language::Rust, 1, 10, 2, &link_file)
                 .unwrap();
@@ -2459,6 +2468,7 @@ mod tests {
                     is_declaration: false,
                 }],
                 edges: vec![],
+                ..Default::default()
             };
             db.replace_file_data(name, Language::Rust, 1, 20, 3, &f)
                 .unwrap();
@@ -2508,6 +2518,7 @@ mod tests {
         let callers_file = ExtractedFile {
             symbols: caller_syms,
             edges: caller_edges,
+            ..Default::default()
         };
         db.replace_file_data("src/callers.rs", Language::Rust, 1, 200, 45, &callers_file)
             .unwrap();
@@ -2586,6 +2597,7 @@ mod tests {
                 is_declaration: false,
             }],
             edges: vec![],
+            ..Default::default()
         };
         let journal = ExtractedFile {
             symbols: vec![ExtractedSymbol {
@@ -2600,6 +2612,7 @@ mod tests {
                 is_declaration: false,
             }],
             edges: vec![],
+            ..Default::default()
         };
         let caller = ExtractedFile {
             symbols: vec![ExtractedSymbol {
@@ -2620,6 +2633,7 @@ mod tests {
                 line: 2,
                 receiver: None,
             }],
+            ..Default::default()
         };
 
         db.replace_file_data("tests/test_fake.py", Language::Python, 1, 20, 2, &fake_agent)
@@ -2721,6 +2735,7 @@ mod tests {
                 is_declaration: false,
             }],
             edges: vec![],
+            ..Default::default()
         };
         let good = ExtractedFile {
             symbols: vec![ExtractedSymbol {
@@ -2735,6 +2750,7 @@ mod tests {
                 is_declaration: false,
             }],
             edges: vec![],
+            ..Default::default()
         };
         db.replace_file_data("src/evil.rs", Language::Rust, 1, 20, 1, &evil)
             .unwrap();

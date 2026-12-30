@@ -206,6 +206,10 @@ impl Confidence {
 pub struct ExtractedFile {
     pub symbols: Vec<ExtractedSymbol>,
     pub edges: Vec<ExtractedEdge>,
+    /// `(declaration, type)`: type of a field (`Motion::cache`), type returned by a function
+    /// (`Motion::init()`), target of an alias (`Vec3`), root file of a package (`%lucid`). Types
+    /// are written like `ExtractedEdge::receiver`, as seen from this file.
+    pub types: Vec<(String, String)>,
 }
 
 /// A symbol extracted from a file before database IDs are assigned.
@@ -236,12 +240,19 @@ pub struct ExtractedEdge {
     pub kind: EdgeKind,
     /// 1-based line number where the reference occurs
     pub line: u32,
-    /// What the call is made on, when the name alone is not enough to link it (Python only):
-    /// - `?`: an object whose type is unknown (`obj.at()`), or a variable (`callback()`);
+    /// What the call is made on, when the name alone is not enough to link it. In every language,
+    /// `?` stands for an object whose type is unknown (`obj.at()`) or a variable (`callback()`).
+    ///
+    /// Python:
     /// - `@Motion`: a class of the same file (`Motion.at()`);
     /// - `numpy.add`, `.motion`: an import path (`np.add.at()`), several being separated by `|`
     ///   (`try: import a as x` / `except ImportError: import b as x`). A bare name defined
     ///   nowhere in the file comes from `builtins`, or from the modules imported with `*`.
+    ///
+    /// Zig:
+    /// - `@Motion::init()::cache`: a path from a declaration of the same file, or of another one
+    ///   (`@../chunk.zig::Chunk`); `@` alone is the file itself, which is a type;
+    /// - `%std::ArrayList()`: the same, from an imported package.
     pub receiver: Option<String>,
 }
 

@@ -1,10 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
-use crate::extract::{LanguageExtractor, parse_with_timeout, truncate_name};
+use crate::extract::zig_scope::{Callee, ZigScopes};
+use crate::extract::{EdgeKey, LanguageExtractor, parse_with_timeout, truncate_name};
 use crate::model::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, Language, SymbolKind};
 
 pub struct ZigExtractor;
@@ -23,15 +24,13 @@ impl LanguageExtractor for ZigExtractor {
         let tree = parse_with_timeout(&mut parser, source, "Zig")?;
         let root = tree.root_node();
 
-        let (import_file_aliases, stdlib_aliases) = collect_file_aliases(root, source);
-
         let mut collector = ZigCollector {
             source,
             file: ExtractedFile::default(),
             seen_edges: HashSet::new(),
-            import_file_aliases,
-            stdlib_aliases,
+            scopes: ZigScopes::collect(root, source),
         };
+        collector.file.types = std::mem::take(&mut collector.scopes.types);
         collector.walk_iterative(root);
         Ok(collector.file)
     }
@@ -55,93 +54,15 @@ struct WalkFrame<'tree> {
     is_else_branch: bool,
 }
 
-struct ZigCollector<'a> {
+struct ZigCollector<'a, 't> {
     source: &'a str,
     file: ExtractedFile,
-    seen_edges: HashSet<(Option<usize>, EdgeKind, String, u32)>,
-    import_file_aliases: HashMap<String, String>,
-    stdlib_aliases: HashSet<String>,
+    seen_edges: HashSet<EdgeKey>,
+    scopes: ZigScopes<'t, 'a>,
 }
 
-/// Iterative pre-pass over container-level `variable_declaration`s so forward references
-/// to bottom-of-file `@import("chunk.zig")` and `std.*` aliases resolve accurately.
-fn collect_file_aliases(root: Node, source: &str) -> (HashMap<String, String>, HashSet<String>) {
-    let mut import_file_aliases: HashMap<String, String> = HashMap::new();
-    let mut stdlib_aliases: HashSet<String> = HashSet::new();
-    stdlib_aliases.insert("std".to_string());
-    stdlib_aliases.insert("builtin".to_string());
-
-    // Store deferred `const alias = root.member` candidates to resolve one hop after all
-    // `@import` bindings have been discovered (handles declaration order cleanly).
-    let mut member_aliases: Vec<(String, String)> = Vec::new();
-    let mut stack: Vec<(Node, usize)> = vec![(root, 0)];
-
-    while let Some((node, depth)) = stack.pop() {
-        if depth > MAX_AST_DEPTH {
-            continue;
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            match child.kind() {
-                "variable_declaration" => {
-                    let Some((_, name, rhs_opt)) = parse_var_decl(child, source) else {
-                        continue;
-                    };
-                    let Some(rhs) = rhs_opt else {
-                        continue;
-                    };
-                    if rhs.kind() == "builtin_function" {
-                        if let Some((bname, first_arg)) = parse_builtin_first_string_arg(rhs, source)
-                            && bname == "@import"
-                        {
-                            if matches!(first_arg.as_str(), "std" | "builtin") {
-                                stdlib_aliases.insert(name);
-                            } else if is_local_zig_import(&first_arg)
-                                && let Some(stem) = zig_import_stem(&first_arg)
-                            {
-                                import_file_aliases.insert(name, stem);
-                            }
-                        }
-                    } else if rhs.kind() == "field_expression" {
-                        if let Some(root_ident) = root_field_ident(rhs, source) {
-                            member_aliases.push((name, root_ident));
-                        }
-                    } else if is_container_node(rhs.kind()) && depth < MAX_AST_DEPTH {
-                        stack.push((rhs, depth + 1));
-                    }
-                }
-                "source_file"
-                | "struct_declaration"
-                | "union_declaration"
-                | "opaque_declaration"
-                | "enum_declaration" => {
-                    if depth < MAX_AST_DEPTH {
-                        stack.push((child, depth + 1));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // One-hop (iterated to fixed point with a small cap) propagation of stdlib member aliases.
-    for _ in 0..4 {
-        let mut changed = false;
-        for (alias, root_ident) in &member_aliases {
-            if stdlib_aliases.contains(root_ident) && stdlib_aliases.insert(alias.clone()) {
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    (import_file_aliases, stdlib_aliases)
-}
-
-impl<'a> ZigCollector<'a> {
-    fn walk_iterative<'tree>(&mut self, root: Node<'tree>) {
+impl<'a, 'tree> ZigCollector<'a, 'tree> {
+    fn walk_iterative(&mut self, root: Node<'tree>) {
         let mut stack = vec![WalkFrame {
             node: root,
             parent_symbol_index: None,
@@ -481,12 +402,13 @@ impl<'a> ZigCollector<'a> {
                                         path,
                                         EdgeKind::IncludesFile,
                                         line,
+                                        None,
                                     );
                                 }
                             }
                             "@call" => {
                                 if let Some(callee_node) = nth_arg_expr(args_node, 1)
-                                    && let Some(callee) = self.extract_callee(
+                                    && let Some((callee, receiver)) = self.extract_callee(
                                         callee_node,
                                         current_container.as_deref(),
                                     )
@@ -497,6 +419,7 @@ impl<'a> ZigCollector<'a> {
                                         callee,
                                         EdgeKind::Calls,
                                         line,
+                                        receiver,
                                     );
                                 }
                             }
@@ -519,11 +442,17 @@ impl<'a> ZigCollector<'a> {
                 "call_expression" => {
                     let func_node = node.child_by_field_name("function");
                     if let Some(fn_node) = func_node
-                        && let Some(callee) =
+                        && let Some((callee, receiver)) =
                             self.extract_callee(fn_node, current_container.as_deref())
                     {
                         let line = node.start_position().row as u32 + 1;
-                        self.push_edge(enclosing_callable_index, callee, EdgeKind::Calls, line);
+                        self.push_edge(
+                            enclosing_callable_index,
+                            callee,
+                            EdgeKind::Calls,
+                            line,
+                            receiver,
+                        );
                     }
 
                     if depth < MAX_AST_DEPTH {
@@ -688,7 +617,7 @@ impl<'a> ZigCollector<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_children_with_docs<'tree>(
+    fn push_children_with_docs(
         &self,
         stack: &mut Vec<WalkFrame<'tree>>,
         container: Node<'tree>,
@@ -738,7 +667,7 @@ impl<'a> ZigCollector<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_plain_children<'tree>(
+    fn push_plain_children(
         &self,
         stack: &mut Vec<WalkFrame<'tree>>,
         parent: Node<'tree>,
@@ -779,79 +708,17 @@ impl<'a> ZigCollector<'a> {
             && is_local_zig_import(&path)
         {
             let line = node.start_position().row as u32 + 1;
-            self.push_edge(None, path, EdgeKind::IncludesFile, line);
+            self.push_edge(None, path, EdgeKind::IncludesFile, line, None);
         }
     }
 
-    fn extract_callee(&self, fn_node: Node, current_container: Option<&str>) -> Option<String> {
-        match fn_node.kind() {
-            "identifier" => {
-                let ident = node_text(fn_node, self.source)?.trim();
-                if ident.is_empty() || is_zig_keyword_or_type(ident) {
-                    return None;
-                }
-                Some(truncate_name(ident))
-            }
-            "field_expression" => {
-                let member_node = fn_node.child_by_field_name("member")?;
-                let member = node_text(member_node, self.source)?.trim();
-                if member.is_empty() {
-                    return None;
-                }
-                let Some(obj) = fn_node.child_by_field_name("object") else {
-                    return Some(truncate_name(member));
-                };
-
-                // Skip stdlib chains (`std.debug.print`, `mem.eql`, `builtin.os`, ...).
-                if let Some(root_ident) = root_field_ident(obj, self.source)
-                    && self.stdlib_aliases.contains(&root_ident)
-                {
-                    return None;
-                }
-
-                // `@This().helper()`
-                if obj.kind() == "builtin_function"
-                    && parse_builtin_name(obj, self.source).is_some_and(|(n, _)| n == "@This")
-                {
-                    return Some(match current_container {
-                        Some(owner) => truncate_name(&format!("{owner}::{member}")),
-                        None => truncate_name(member),
-                    });
-                }
-
-                match obj.kind() {
-                    "identifier" => {
-                        let obj_name = node_text(obj, self.source)?.trim();
-                        if matches!(obj_name, "self" | "this" | "Self") {
-                            Some(match current_container {
-                                Some(owner) => truncate_name(&format!("{owner}::{member}")),
-                                None => truncate_name(member),
-                            })
-                        } else if let Some(stem) = self.import_file_aliases.get(obj_name) {
-                            Some(truncate_name(&format!("{stem}::{member}")))
-                        } else if obj_name.starts_with(|c: char| c.is_ascii_uppercase()) {
-                            Some(truncate_name(&format!("{obj_name}::{member}")))
-                        } else {
-                            Some(truncate_name(member))
-                        }
-                    }
-                    "field_expression" => {
-                        let imm = obj
-                            .child_by_field_name("member")
-                            .and_then(|m| node_text(m, self.source))
-                            .map(|s| s.trim())
-                            .unwrap_or("");
-                        if imm.starts_with(|c: char| c.is_ascii_uppercase()) {
-                            Some(truncate_name(&format!("{imm}::{member}")))
-                        } else {
-                            Some(truncate_name(member))
-                        }
-                    }
-                    _ => Some(truncate_name(member)),
-                }
-            }
-            _ => None,
+    fn extract_callee(&self, fn_node: Node<'tree>, current_container: Option<&str>) -> Option<Callee> {
+        if fn_node.kind() == "identifier"
+            && is_zig_keyword_or_type(node_text(fn_node, self.source)?.trim())
+        {
+            return None;
         }
+        self.scopes.callee(fn_node, current_container)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -887,6 +754,7 @@ impl<'a> ZigCollector<'a> {
         dst_name: String,
         kind: EdgeKind,
         line: u32,
+        receiver: Option<String>,
     ) {
         let dst = truncate_name(&dst_name);
         if dst.is_empty() {
@@ -894,20 +762,20 @@ impl<'a> ZigCollector<'a> {
         }
         if self
             .seen_edges
-            .insert((src_symbol_index, kind, dst.clone(), line))
+            .insert((src_symbol_index, kind, dst.clone(), line, receiver.clone()))
         {
             self.file.edges.push(ExtractedEdge {
                 src_symbol_index,
                 dst_name: dst,
                 kind,
                 line,
-                receiver: None,
+                receiver,
             });
         }
     }
 }
 
-fn is_container_node(kind: &str) -> bool {
+pub(super) fn is_container_node(kind: &str) -> bool {
     matches!(
         kind,
         "struct_declaration"
@@ -918,7 +786,7 @@ fn is_container_node(kind: &str) -> bool {
     )
 }
 
-fn find_returned_container(ret_node: Node) -> Option<Node> {
+pub(super) fn find_returned_container(ret_node: Node) -> Option<Node> {
     let mut cursor = ret_node.walk();
     let mut curr = ret_node
         .children(&mut cursor)
@@ -983,7 +851,7 @@ fn parse_var_decl<'tree>(node: Node<'tree>, source: &str) -> Option<(bool, Strin
     Some((is_const, name?, rhs))
 }
 
-fn parse_builtin_name<'a, 'tree>(
+pub(super) fn parse_builtin_name<'a, 'tree>(
     node: Node<'tree>,
     source: &'a str,
 ) -> Option<(&'a str, Node<'tree>)> {
@@ -1006,7 +874,7 @@ fn parse_builtin_first_string_arg(node: Node, source: &str) -> Option<(String, S
     Some((bname.to_string(), arg))
 }
 
-fn first_string_arg(args_node: Node, source: &str) -> Option<String> {
+pub(super) fn first_string_arg(args_node: Node, source: &str) -> Option<String> {
     let expr = nth_arg_expr(args_node, 0)?;
     if expr.kind() != "string" {
         return None;
@@ -1015,7 +883,7 @@ fn first_string_arg(args_node: Node, source: &str) -> Option<String> {
     unquote_zig_string(raw)
 }
 
-fn nth_arg_expr(args_node: Node, target_idx: usize) -> Option<Node> {
+pub(super) fn nth_arg_expr(args_node: Node, target_idx: usize) -> Option<Node> {
     let mut cursor = args_node.walk();
     args_node
         .children(&mut cursor)
@@ -1023,7 +891,7 @@ fn nth_arg_expr(args_node: Node, target_idx: usize) -> Option<Node> {
         .nth(target_idx)
 }
 
-fn unquote_zig_string(raw: &str) -> Option<String> {
+pub(super) fn unquote_zig_string(raw: &str) -> Option<String> {
     let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
     if !inner.contains('\\') {
         return Some(inner.to_string());
@@ -1057,7 +925,7 @@ fn is_valid_include_path(path: &str) -> bool {
         && !path.chars().any(char::is_control)
 }
 
-fn is_local_zig_import(path: &str) -> bool {
+pub(super) fn is_local_zig_import(path: &str) -> bool {
     is_valid_include_path(path) && (strip_zig_ext(path).is_some() || path.contains('/'))
 }
 
@@ -1069,7 +937,7 @@ fn strip_zig_ext(path: &str) -> Option<&str> {
         .then(|| &path[..cut])
 }
 
-fn zig_import_stem(path: &str) -> Option<String> {
+pub(super) fn zig_import_stem(path: &str) -> Option<String> {
     let fname = path.replace('\\', "/");
     let last = fname.rsplit('/').next().unwrap_or(&fname);
     let stem = strip_zig_ext(last).unwrap_or(last);
@@ -1078,23 +946,6 @@ fn zig_import_stem(path: &str) -> Option<String> {
     } else {
         Some(stem.to_string())
     }
-}
-
-fn root_field_ident(node: Node, source: &str) -> Option<String> {
-    let mut cur = node;
-    for _ in 0..32 {
-        match cur.kind() {
-            "identifier" => {
-                let t = node_text(cur, source)?.trim();
-                return (!t.is_empty()).then(|| t.to_string());
-            }
-            "field_expression" => {
-                cur = cur.child_by_field_name("object")?;
-            }
-            _ => return None,
-        }
-    }
-    None
 }
 
 fn extract_test_label(node: Node, source: &str) -> String {
@@ -1186,7 +1037,7 @@ fn join_scope(scope: Option<&str>, name: &str) -> String {
     }
 }
 
-fn node_text<'a>(node: Node, source: &'a str) -> Option<&'a str> {
+pub(super) fn node_text<'a>(node: Node, source: &'a str) -> Option<&'a str> {
     source.get(node.start_byte()..node.end_byte())
 }
 

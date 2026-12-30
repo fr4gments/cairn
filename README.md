@@ -79,7 +79,7 @@ Supported languages:
 - **C++** (`.cpp`, `.cc`, `.cxx`, `.c++`, `.hpp`, `.hh`, `.hxx`, `.h++`, `.h`, `.ipp`, `.tpp`, `.inl`) — namespaces, classes, structs, unions, enums, templates, functions, methods (including out-of-line `Class::method` and header declarations), type aliases (`using` / `typedef`), `#define` constants/macros, calls (with `this->` rewriting and stdlib noise filtering), and `#include "..."` cross-file links.
 - **JavaScript** (`.js`, `.mjs`, `.cjs`, `.jsx`) — functions, async/generator functions, arrow/function expressions, classes, methods, class arrow fields, uppercase/exported constants, CommonJS `exports.*` / `module.exports.*` and `require(...)`, ESM `import`/`export ... from`, dynamic `import(...)`, JSX component render edges, `this.` rewriting, and global/prototype noise filtering.
 - **TypeScript / TSX** (`.ts`, `.mts`, `.cts`, `.tsx`, `.d.ts`) — everything from JavaScript plus interfaces, type aliases, enums, namespaces, overload/abstract/ambient declarations (`is_declaration`), NodeNext `.js`→`.ts` remapping, extensionless & `index.*` barrel resolution, and JS↔TS cross-file call linking.
-- **Zig** (`.zig`) — structs, unions, opaques, enums, error sets, consts, vars, functions, methods, `extern fn` declarations, generic type functions (`fn Box(comptime T: type) type { return struct { ... }; }`), `test` blocks, `@import` file-module alias calls (`chunk::flush`), `@embedFile` / `@cInclude` links, `@call(...)`, `self`/`Self`/`@This()` calls, and `std`/`builtin` noise filtering.
+- **Zig** (`.zig`) — structs, unions, opaques, enums, error sets, consts, vars, functions, methods, `extern fn` declarations, generic type functions (`fn Box(comptime T: type) type { return struct { ... }; }`), `test` blocks, `@import` file-module alias calls (`chunk::flush`), `@embedFile` / `@cInclude` links, `@call(...)`, `self`/`Self`/`@This()` calls, method calls linked through the type of the object (parameters, fields, returned types, aliases, generic instances, `build.zig` modules), and `std`/`builtin` noise filtering.
 
 Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
 - C, HTML/CSS, Assembly.
@@ -87,7 +87,6 @@ Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
 Known limitations:
 - **Inherited methods**: `this.` / `self.` / `this->` calls (JS/TS, Python, C++) are qualified to the enclosing class (`Sub::method`) without walking inheritance hierarchies, so `callers Base::method` will not include calls made on a subclass instance via `this.method()`.
 - TypeScript `export import x = require(...)` re-export syntax does not emit an include/import edge.
-- **Zig generic type aliases**: `const List = ListType(u8); List.init()` is not linked back to `ListType::init`, so `callers` and `trace` will not resolve calls through instantiated generic type aliases.
 - **Rust re-exports**: a function called through a `pub use` path (`crate::dial()` for `net::tcp::dial`) stays unresolved; a plain `dial()` call is linked.
 - **Dead-code analysis scope**:
   - `cairn dead` cannot see callers located in non-UTF-8, HTML/template (e.g. `.html`/`.astro`/`.svelte`), `.gitignored`, or >16 MiB files.
@@ -95,7 +94,7 @@ Known limitations:
 
 ## Benchmarks
 
-Single native release binary: **18.3 MB** *(17.5 MiB)* (8 bundled tree-sitter grammars: Rust, WGSL, GLSL, Python, C++, JavaScript, TypeScript/TSX, Zig — 12 MCP tools, no runtime, no background daemon).
+Single native release binary: **18.6 MB** *(17.7 MiB)* (8 bundled tree-sitter grammars: Rust, WGSL, GLSL, Python, C++, JavaScript, TypeScript/TSX, Zig — 12 MCP tools, no runtime, no background daemon).
 
 Measured on Linux x86-64 (**v0.8.0** release build, median of 5 runs; index sizes in decimal MB; 293-file Python/Rust row originally measured on v0.3.0):
 
@@ -137,10 +136,10 @@ Download prebuilt archives from [GitHub Releases](https://github.com/fr4gments/c
 - **Windows**: `.zip` for `x86_64`
 - **Checksums**: verify downloads against `SHA256SUMS.txt` attached to each release.
 
-Example (Linux/macOS, `v0.9.1`):
+Example (Linux/macOS, `v0.9.2`):
 
 ```bash
-TAG="v0.9.1"
+TAG="v0.9.2"
 TARGET="x86_64-unknown-linux-musl" # or x86_64-unknown-linux-gnu, aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
 curl -fsSLO "https://github.com/fr4gments/cairn/releases/download/${TAG}/cairn-${TAG}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/fr4gments/cairn/releases/download/${TAG}/SHA256SUMS.txt"

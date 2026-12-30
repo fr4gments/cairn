@@ -7,5 +7,6 @@ pub mod mcp_config;
 pub mod model;
 mod python_modules;
 pub mod query;
+mod receivers;
 pub mod scanner;
 pub mod trace;

@@ -3,16 +3,21 @@ pub mod glsl;
 pub mod js;
 pub mod python;
 mod python_scope;
+pub(crate) mod receiver;
 pub mod rust;
 pub mod wgsl;
 pub mod zig;
+mod zig_scope;
 
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use tree_sitter::{ParseOptions, Parser, Tree};
 
-use crate::model::{ExtractedFile, Language};
+use crate::model::{EdgeKind, ExtractedFile, Language};
+
+/// Caller, kind, callee, line and receiver: what makes an edge unique in a file.
+type EdgeKey = (Option<usize>, EdgeKind, String, u32, Option<String>);
 
 /// Maximum character length preserved for extracted symbol names and scope strings.
 pub const MAX_NAME_CHARS: usize = 256;

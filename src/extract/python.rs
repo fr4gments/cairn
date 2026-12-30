@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
 use crate::extract::python_scope::Scopes;
-use crate::extract::{LanguageExtractor, parse_with_timeout, truncate_name};
+use crate::extract::{EdgeKey, LanguageExtractor, parse_with_timeout, truncate_name};
 use crate::model::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, Language, SymbolKind};
 
 pub struct PythonExtractor;
@@ -47,9 +47,6 @@ struct WalkFrame<'tree> {
     depth: usize,
     leading_doc: String,
 }
-
-/// Caller, kind, callee, line and receiver.
-type EdgeKey = (Option<usize>, EdgeKind, String, u32, Option<String>);
 
 struct PythonCollector<'a> {
     source: &'a str,

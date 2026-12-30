@@ -10,9 +10,10 @@ use crate::model::{
     HotspotSort, Language, SymbolKind, SymbolRecord,
 };
 use crate::python_modules::{PythonModules, is_inside};
+use crate::receivers::{Link, Receivers, extend_changed_names, names_in};
 
-const SCHEMA_VERSION: &str = "10";
-const SCHEMA_VERSION_NUM: u32 = 10;
+const SCHEMA_VERSION: &str = "11";
+const SCHEMA_VERSION_NUM: u32 = 11;
 
 /// Incoming edges of a symbol. The unary `+` keeps SQLite off the low-selectivity `kind` and
 /// `dst_symbol_id IS NULL` indexes: without it, each lookup reads most of the edges table
@@ -62,8 +63,18 @@ const REMOVED_SYMBOL_EDGES_SQL: &str = "SELECT e.id, sf.path, e.src_symbol_id, s
             AND +e.dst_symbol_id IS NOT NULL))
  ORDER BY sf.path ASC, e.line ASC";
 
-/// Calls made on an imported module (see `ExtractedEdge::receiver`).
-const IMPORT_RECEIVER_SQL: &str = "receiver IS NOT NULL AND substr(receiver, 1, 1) NOT IN ('?', '@')";
+/// What is known of types (see `ExtractedEdge::receiver` and `ExtractedFile::types`). The index
+/// holds the receivers that say something.
+const TYPES_SQL: &str = "CREATE TABLE IF NOT EXISTS types (
+         file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+         name TEXT NOT NULL,
+         type TEXT NOT NULL,
+         PRIMARY KEY (file_id, name)
+     ) WITHOUT ROWID;
+     DROP INDEX IF EXISTS idx_symbols_file_id;
+     CREATE INDEX IF NOT EXISTS idx_symbols_file_qualified ON symbols(file_id, qualified_name);
+     CREATE INDEX IF NOT EXISTS idx_edges_receiver ON edges(receiver, dst_name)
+         WHERE receiver IS NOT NULL AND receiver != '?';";
 
 /// Deepest `super::super::...` chain resolved to a module file.
 const MAX_SUPER_LEVELS: usize = 4;
@@ -310,20 +321,21 @@ impl Database {
                 );
             }
         }
-        if has_files
-            && matches!(
-                current_version.as_deref(),
-                Some("2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
-            )
-        {
-            // v9 -> v10: Python calls remember what they are made on, so Python files must be
-            // re-extracted on the next refresh.
+        let version_num = current_version.as_deref().and_then(|v| v.parse::<u32>().ok());
+        if has_files && let Some(from @ 2..) = version_num {
+            // Calls remember what they are made on, one language after the other: the files of
+            // those that the index does not know yet are re-extracted on the next refresh.
             if !table_has_column(&tx, "edges", "receiver")? {
                 tx.execute_batch("ALTER TABLE edges ADD COLUMN receiver TEXT;")?;
             }
-            tx.execute("UPDATE files SET mtime_ns = -1 WHERE language = 'python'", [])?;
+            tx.execute_batch(TYPES_SQL)?;
+            for (since, language) in [(10, "python"), (11, "zig")] {
+                if from < since {
+                    tx.execute("UPDATE files SET mtime_ns = -1 WHERE language = ?1", [language])?;
+                }
+            }
         }
-        if has_files && matches!(current_version.as_deref(), Some("8") | Some("9")) {
+        if has_files && let Some(8..) = version_num {
             // v8 -> v9: adds Zig and GLSL languages without altering existing indexed symbols.
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
@@ -376,6 +388,7 @@ impl Database {
             tx.execute_batch(
                 "DROP TABLE IF EXISTS symbols_fts;
                  DROP TABLE IF EXISTS edges;
+                 DROP TABLE IF EXISTS types;
                  DROP TABLE IF EXISTS symbols;
                  DROP TABLE IF EXISTS files;
                  DROP TABLE IF EXISTS meta;",
@@ -434,7 +447,6 @@ impl Database {
                  tokenize='unicode61 tokenchars _'
              );
 
-             CREATE INDEX IF NOT EXISTS idx_symbols_file_id ON symbols(file_id);
              CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
              CREATE INDEX IF NOT EXISTS idx_symbols_qualified_name ON symbols(qualified_name);
              CREATE INDEX IF NOT EXISTS idx_edges_src_symbol_id ON edges(src_symbol_id);
@@ -444,6 +456,7 @@ impl Database {
              CREATE INDEX IF NOT EXISTS idx_edges_src_file_id ON edges(src_file_id);
              CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);",
         )?;
+        tx.execute_batch(TYPES_SQL)?;
 
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
@@ -519,9 +532,14 @@ impl Database {
         let mut dirty_symbol_names: HashSet<String> = HashSet::new();
         let mut lookup_names: HashSet<String> = HashSet::new();
         let mut had_path_changes = !removed.is_empty();
-        let mut had_python_path_changes = removed
+        // Files that decide where an import leads.
+        let mut had_module_changes = removed
             .iter()
-            .any(|p| p.ends_with(".py") || p.ends_with(".pyi"));
+            .any(|p| [".py", ".pyi", ".zig"].iter().any(|ext| p.ends_with(ext)));
+
+        // Declarations that changed, and calls that lose the symbol they are linked to.
+        let mut changed_names: HashSet<String> = HashSet::new();
+        let mut unlinked_edges: Vec<i64> = Vec::new();
 
         if use_incremental {
             let mut exists_stmt = tx.prepare("SELECT 1 FROM files WHERE path = ?1")?;
@@ -559,7 +577,7 @@ impl Database {
                     .is_some();
                 if !exists {
                     had_path_changes = true;
-                    had_python_path_changes |= u.lang == Language::Python;
+                    had_module_changes |= matches!(u.lang, Language::Python | Language::Zig);
                 } else {
                     let rows = sym_stmt.query_map(params![u.path], |r| {
                         Ok((
@@ -614,6 +632,24 @@ impl Database {
                 }
             }
 
+            let mut edge_stmt = tx.prepare(
+                "SELECT e.id FROM files f
+                 JOIN symbols s ON s.file_id = f.id
+                 JOIN edges e ON e.dst_symbol_id = s.id
+                 WHERE f.path = ?1 AND e.receiver IS NOT NULL AND e.receiver != '?'",
+            )?;
+            let nothing = ExtractedFile::default();
+            for (path, new) in removed
+                .iter()
+                .map(|path| (path, &nothing))
+                .chain(updates.iter().map(|u| (&u.path, &u.extracted)))
+            {
+                changed_names.extend(changed_declarations(&tx, path, new)?);
+                for id in edge_stmt.query_map(params![path], |r| r.get(0))? {
+                    unlinked_edges.push(id?);
+                }
+            }
+            extend_changed_names(&tx, &mut changed_names, had_module_changes)?;
             lookup_names.extend(dirty_symbol_names.iter().cloned());
         }
 
@@ -640,8 +676,10 @@ impl Database {
                 &updated_file_ids,
                 &dirty_symbol_names,
                 &lookup_names,
+                &changed_names,
+                &unlinked_edges,
                 had_path_changes,
-                had_python_path_changes,
+                had_module_changes,
             )?;
         } else {
             resolve_edges_in_tx(&tx)?;
@@ -1442,6 +1480,14 @@ fn replace_file_in_tx(
         }
     }
 
+    {
+        let mut ins_type =
+            tx.prepare("INSERT OR IGNORE INTO types(file_id, name, type) VALUES (?1, ?2, ?3)")?;
+        for (name, ty) in &extracted.types {
+            ins_type.execute(params![file_id, name, ty])?;
+        }
+    }
+
     Ok(file_id)
 }
 
@@ -1462,17 +1508,20 @@ fn resolve_single_edge(
     file_by_path: &HashMap<String, i64>,
     suffix_index: &HashMap<String, Option<i64>>,
     python_modules: &PythonModules,
+    receivers: &Receivers,
     by_qualified: &HashMap<String, Vec<SymLookupEntry>>,
     by_name: &HashMap<String, Vec<SymLookupEntry>>,
-) -> Option<(Option<i64>, Option<i64>, Confidence)> {
-    let (src_path, src_lang) = file_info_by_id.get(&edge.src_file_id)?;
+) -> Result<Option<Link>> {
+    let Some((src_path, src_lang)) = file_info_by_id.get(&edge.src_file_id) else {
+        return Ok(None);
+    };
 
     let resolved = match edge.kind {
         EdgeKind::IncludesFile => {
             if matches!(src_lang.as_str(), "javascript" | "typescript") {
                 let Some(normalized) = resolve_relative_path_checked(src_path, &edge.dst_name)
                 else {
-                    return Some((None, None, Confidence::Unresolved));
+                    return Ok(Some((None, None, Confidence::Unresolved)));
                 };
                 if !normalized.is_empty()
                     && let Some(&fid) = file_by_path.get(&normalized)
@@ -1509,6 +1558,9 @@ fn resolve_single_edge(
             );
             match edge.receiver.as_deref() {
                 None => by_name_only,
+                Some(receiver) if src_lang != "python" => {
+                    receivers.resolve(edge.src_file_id, &edge.dst_name, receiver, by_name_only)?
+                }
                 Some(receiver) => {
                     let homonyms = by_name.get(&edge.dst_name).map_or(&[][..], Vec::as_slice);
                     resolve_python_receiver(
@@ -1526,7 +1578,7 @@ fn resolve_single_edge(
             if edge.kind == EdgeKind::Imports
                 && matches!(src_lang.as_str(), "javascript" | "typescript")
             {
-                return Some((None, None, Confidence::Unresolved));
+                return Ok(Some((None, None, Confidence::Unresolved)));
             }
             if let Some(cands) = by_qualified.get(&edge.dst_name) {
                 let compat: Vec<&SymLookupEntry> = cands
@@ -1544,7 +1596,7 @@ fn resolve_single_edge(
         }
     };
 
-    Some(resolved)
+    Ok(Some(resolved))
 }
 
 fn is_import_receiver(receiver: &str) -> bool {
@@ -1559,8 +1611,8 @@ fn resolve_python_receiver(
     src_path: &str,
     modules: &PythonModules,
     homonyms: &[SymLookupEntry],
-    by_name_only: (Option<i64>, Option<i64>, Confidence),
-) -> (Option<i64>, Option<i64>, Confidence) {
+    by_name_only: Link,
+) -> Link {
     let guess = match by_name_only {
         (Some(id), file, _) => (Some(id), file, Confidence::Ambiguous),
         unresolved => unresolved,
@@ -1691,21 +1743,59 @@ fn insert_qname_and_suffixes(set: &mut HashSet<String>, qname: &str) {
     }
 }
 
+/// Last names of the declarations of a file that `new` adds, removes, or gives another type.
+fn changed_declarations(
+    tx: &Transaction<'_>,
+    path: &str,
+    new: &ExtractedFile,
+) -> Result<HashSet<String>> {
+    let mut count: HashMap<(String, String), i32> = HashMap::new();
+    let mut symbols = tx.prepare(
+        "SELECT s.qualified_name, s.kind || s.is_declaration FROM symbols s
+         JOIN files f ON f.id = s.file_id WHERE f.path = ?1",
+    )?;
+    let mut types = tx.prepare(
+        "SELECT t.name, t.type FROM types t JOIN files f ON f.id = t.file_id WHERE f.path = ?1",
+    )?;
+    for stmt in [&mut symbols, &mut types] {
+        for old in stmt.query_map(params![path], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            *count.entry(old?).or_default() -= 1;
+        }
+    }
+    for symbol in &new.symbols {
+        let kind = format!("{}{}", symbol.kind.as_str(), symbol.is_declaration as i64);
+        *count.entry((symbol.qualified_name.clone(), kind)).or_default() += 1;
+    }
+    for declaration in &new.types {
+        *count.entry(declaration.clone()).or_default() += 1;
+    }
+    Ok(count
+        .iter()
+        .filter(|(_, n)| **n != 0)
+        .filter_map(|((name, _), _)| names_in(name).last().map(str::to_string))
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_edges_incremental_in_tx(
     tx: &Transaction<'_>,
     updated_file_ids: &[i64],
     dirty_symbol_names: &HashSet<String>,
     lookup_names: &HashSet<String>,
+    changed_names: &HashSet<String>,
+    unlinked_edges: &[i64],
     had_path_changes: bool,
-    had_python_path_changes: bool,
+    had_module_changes: bool,
 ) -> Result<()> {
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _cairn_updated_files (file_id INTEGER PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS _cairn_dirty_syms (name TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS _cairn_lookup_names (name TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS _cairn_dirty_receivers (edge_id INTEGER PRIMARY KEY);
          DELETE FROM _cairn_updated_files;
          DELETE FROM _cairn_dirty_syms;
-         DELETE FROM _cairn_lookup_names;",
+         DELETE FROM _cairn_lookup_names;
+         DELETE FROM _cairn_dirty_receivers;",
     )?;
 
     {
@@ -1726,21 +1816,45 @@ fn resolve_edges_incremental_in_tx(
             ins.execute(params![name])?;
         }
     }
-    if had_python_path_changes {
-        // An import may now lead inside or outside the repository: re-link the calls made on it.
-        tx.execute(
-            &format!(
-                "INSERT OR IGNORE INTO _cairn_lookup_names(name)
-                 SELECT dst_name FROM edges WHERE {IMPORT_RECEIVER_SQL}"
-            ),
-            [],
+    // Calls whose receiver is worth another look: it goes through a declaration that changed, or
+    // through an import that may now lead inside or outside the repository.
+    {
+        let mut ins =
+            tx.prepare("INSERT OR IGNORE INTO _cairn_dirty_receivers(edge_id) VALUES (?1)")?;
+        for id in unlinked_edges {
+            ins.execute(params![id])?;
+        }
+        let mut stmt = tx.prepare(
+            "SELECT id, receiver, dst_name FROM edges
+             WHERE receiver IS NOT NULL AND receiver != '?' AND ?1 ORDER BY receiver, dst_name",
         )?;
+        let mut rows = stmt.query(params![had_module_changes || !changed_names.is_empty()])?;
+        let mut last: Option<(String, String, bool)> = None;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let receiver = row.get_ref(1)?.as_str()?;
+            let dst_name = row.get_ref(2)?.as_str()?;
+            let is_dirty = match &last {
+                Some((r, d, is_dirty)) if r == receiver && d == dst_name => *is_dirty,
+                _ => {
+                    let is_dirty = had_module_changes && !receiver.starts_with('@')
+                        || names_in(receiver)
+                            .chain(names_in(dst_name))
+                            .any(|n| changed_names.contains(n));
+                    last = Some((receiver.to_string(), dst_name.to_string(), is_dirty));
+                    is_dirty
+                }
+            };
+            if is_dirty {
+                ins.execute(params![id])?;
+            }
+        }
     }
 
     let mut seen_edge_ids: HashSet<i64> = HashSet::new();
     let mut affected_edges: Vec<EdgeToResolve> = Vec::new();
     let mut has_include_edges = false;
-    let mut has_import_receivers = false;
+    let mut has_receivers = false;
 
     let mut push_edge_rows = |sql: &str| -> Result<()> {
         let mut stmt = tx.prepare(sql)?;
@@ -1764,7 +1878,7 @@ fn resolve_edges_incremental_in_tx(
                 if kind == EdgeKind::IncludesFile {
                     has_include_edges = true;
                 }
-                has_import_receivers |= receiver.as_deref().is_some_and(is_import_receiver);
+                has_receivers |= receiver.as_deref().is_some_and(|r| r != "?");
                 affected_edges.push(EdgeToResolve {
                     id,
                     src_file_id,
@@ -1810,16 +1924,25 @@ fn resolve_edges_incremental_in_tx(
         )?;
     }
 
-    if had_python_path_changes {
-        push_edge_rows(&format!(
-            "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence, receiver
-             FROM edges
-             WHERE {IMPORT_RECEIVER_SQL}"
-        ))?;
-    }
+    push_edge_rows(
+        "SELECT id, src_file_id, dst_name, kind, dst_symbol_id, dst_file_id, confidence, receiver
+         FROM edges
+         WHERE id IN (SELECT edge_id FROM _cairn_dirty_receivers)",
+    )?;
 
     if !affected_edges.is_empty() {
-        let needs_all_files = has_include_edges || has_import_receivers;
+        // Every symbol that these calls may lead to.
+        {
+            let mut ins =
+                tx.prepare("INSERT OR IGNORE INTO _cairn_lookup_names(name) VALUES (?1)")?;
+            for edge in affected_edges.iter().filter(|e| e.receiver.is_some()) {
+                ins.execute(params![edge.dst_name])?;
+                if let Some((_, member)) = edge.dst_name.rsplit_once("::") {
+                    ins.execute(params![member])?;
+                }
+            }
+        }
+        let needs_all_files = has_include_edges || has_receivers;
         let (file_by_path, file_info_by_id, suffix_index) = if needs_all_files {
             load_all_files_maps(tx)?
         } else {
@@ -1840,10 +1963,11 @@ fn resolve_edges_incremental_in_tx(
         };
         let python_modules =
             PythonModules::build(file_by_path.iter().map(|(p, &id)| (p.as_str(), id)));
+        let receivers = Receivers::new(tx, &file_by_path, &file_info_by_id)?;
 
         let mut by_qualified: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
         let mut by_name: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
-        if !lookup_names.is_empty() || had_python_path_changes {
+        if !lookup_names.is_empty() || has_receivers {
             let mut stmt = tx.prepare(
                 "SELECT s.id, s.file_id, f.path, f.language, s.name, s.qualified_name, s.is_declaration
                  FROM symbols s
@@ -1898,9 +2022,10 @@ fn resolve_edges_incremental_in_tx(
                 &file_by_path,
                 &suffix_index,
                 &python_modules,
+                &receivers,
                 &by_qualified,
                 &by_name,
-            ) && (new_sym, new_file, new_conf) != (edge.old_sym, edge.old_file, edge.old_conf)
+            )? && (new_sym, new_file, new_conf) != (edge.old_sym, edge.old_file, edge.old_conf)
             {
                 upd.execute(params![new_sym, new_file, new_conf.as_str(), edge.id])?;
             }
@@ -1910,7 +2035,8 @@ fn resolve_edges_incremental_in_tx(
     tx.execute_batch(
         "DELETE FROM _cairn_updated_files;
          DELETE FROM _cairn_dirty_syms;
-         DELETE FROM _cairn_lookup_names;",
+         DELETE FROM _cairn_lookup_names;
+         DELETE FROM _cairn_dirty_receivers;",
     )?;
     Ok(())
 }
@@ -1918,6 +2044,7 @@ fn resolve_edges_incremental_in_tx(
 fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
     let (file_by_path, file_info_by_id, suffix_index) = load_all_files_maps(tx)?;
     let python_modules = PythonModules::build(file_by_path.iter().map(|(p, &id)| (p.as_str(), id)));
+    let receivers = Receivers::new(tx, &file_by_path, &file_info_by_id)?;
 
     let mut by_qualified: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
     let mut by_name: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
@@ -2009,9 +2136,10 @@ fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
                 &file_by_path,
                 &suffix_index,
                 &python_modules,
+                &receivers,
                 &by_qualified,
                 &by_name,
-            ) && (new_sym, new_file, new_conf) != (edge.old_sym, edge.old_file, edge.old_conf)
+            )? && (new_sym, new_file, new_conf) != (edge.old_sym, edge.old_file, edge.old_conf)
             {
                 updates.push((edge_id, new_sym, new_file, new_conf));
             }
@@ -2110,7 +2238,7 @@ fn build_fts_or_query(query: &str) -> Option<String> {
     }
 }
 
-fn parent_dir(path: &str) -> &str {
+pub(crate) fn parent_dir(path: &str) -> &str {
     match path.rsplit_once('/') {
         Some((dir, _)) => dir,
         None => "",
@@ -2124,7 +2252,7 @@ fn top_dir(path: &str) -> &str {
     }
 }
 
-fn resolve_relative_path(src_file_path: &str, relative: &str) -> String {
+pub(crate) fn resolve_relative_path(src_file_path: &str, relative: &str) -> String {
     let src_dir = parent_dir(src_file_path);
     let combined = if src_dir.is_empty() {
         relative.replace('\\', "/")
@@ -2241,7 +2369,7 @@ fn insert_zig_module_dirty_aliases(set: &mut HashSet<String>, path: &str, name: 
     }
 }
 
-fn zig_module_name_for_path(path: &str) -> Option<&str> {
+pub(crate) fn zig_module_name_for_path(path: &str) -> Option<&str> {
     let cut = path.len().checked_sub(4)?;
     if !path.get(cut..)?.eq_ignore_ascii_case(".zig") {
         return None;
@@ -2615,6 +2743,7 @@ mod tests {
                 },
             ],
             edges: vec![],
+            ..Default::default()
         };
         db.replace_file_data("src/lib.rs", Language::Rust, 100, 200, 12, &file)
             .unwrap();
@@ -2624,6 +2753,7 @@ mod tests {
         let file2 = ExtractedFile {
             symbols: vec![make_sym(SymbolKind::Function, "baz", "baz", 1, 3)],
             edges: vec![],
+            ..Default::default()
         };
         db.replace_file_data("src/lib.rs", Language::Rust, 101, 210, 4, &file2)
             .unwrap();
@@ -2648,6 +2778,7 @@ mod tests {
                 25,
             )],
             edges: vec![],
+            ..Default::default()
         };
         db.replace_file_data("src/render.rs", Language::Rust, 1, 100, 30, &file)
             .unwrap();
@@ -2676,6 +2807,7 @@ mod tests {
                 line: 4,
                 receiver: None,
             }],
+            ..Default::default()
         };
         let wgsl_common = ExtractedFile {
             symbols: vec![
@@ -2695,6 +2827,7 @@ mod tests {
                 ),
             ],
             edges: vec![],
+            ..Default::default()
         };
         let wgsl_main = ExtractedFile {
             symbols: vec![make_sym(SymbolKind::ShaderStage, "fs_main", "fs_main", 1, 20)],
@@ -2714,6 +2847,7 @@ mod tests {
                     receiver: None,
                 },
             ],
+            ..Default::default()
         };
 
         db.replace_file_data("src/render.rs", Language::Rust, 1, 10, 10, &rs_file)
@@ -2794,6 +2928,7 @@ mod tests {
                     receiver: None,
                 },
             ],
+            ..Default::default()
         };
         db.replace_file_data("src/app.rs", Language::Rust, 1, 100, 17, &file)
             .unwrap();
@@ -2826,10 +2961,12 @@ mod tests {
         let f1 = ExtractedFile {
             symbols: vec![make_sym(SymbolKind::Function, "a_b", "a_b", 1, 2)],
             edges: vec![],
+            ..Default::default()
         };
         let f2 = ExtractedFile {
             symbols: vec![make_sym(SymbolKind::Function, "axb", "axb", 1, 2)],
             edges: vec![],
+            ..Default::default()
         };
         db.replace_file_data("src/a_b.rs", Language::Rust, 1, 10, 2, &f1)
             .unwrap();
@@ -2847,6 +2984,7 @@ mod tests {
         let rs_file = ExtractedFile {
             symbols: vec![make_sym(SymbolKind::Function, "compute_total", "compute_total", 1, 3)],
             edges: vec![],
+            ..Default::default()
         };
         let py_file = ExtractedFile {
             symbols: vec![make_sym(SymbolKind::Function, "run", "run", 1, 3)],
@@ -2857,6 +2995,7 @@ mod tests {
                 line: 2,
                 receiver: None,
             }],
+            ..Default::default()
         };
         db.apply_scan_batch(
             &[
@@ -2959,6 +3098,7 @@ mod tests {
                                 2,
                             )],
                             edges: vec![],
+                            ..Default::default()
                         },
                     };
                     db.apply_scan_batch(&[update], &[], "/repo", i as u64)
@@ -2997,6 +3137,7 @@ mod tests {
             let f = ExtractedFile {
                 symbols: vec![make_sym(SymbolKind::Function, "alpha", "alpha", 1, 2)],
                 edges: vec![],
+                ..Default::default()
             };
             db.replace_file_data("src/lib.rs", Language::Rust, 1, 10, 2, &f)
                 .unwrap();
@@ -3119,6 +3260,7 @@ mod tests {
                         line: 2,
                         receiver: None,
                     }],
+                    ..Default::default()
                 },
             });
         }
@@ -3131,6 +3273,7 @@ mod tests {
             extracted: ExtractedFile {
                 symbols: vec![make_sym(SymbolKind::Function, "shared", "shared", 1, 3)],
                 edges: vec![],
+                ..Default::default()
             },
         });
         initial.push(PendingFileUpdate {
@@ -3148,6 +3291,7 @@ mod tests {
                     line: 2,
                     receiver: None,
                 }],
+                ..Default::default()
             },
         });
         initial.push(PendingFileUpdate {
@@ -3159,6 +3303,7 @@ mod tests {
             extracted: ExtractedFile {
                 symbols: vec![make_sym(SymbolKind::Function, "fx_main", "fx_main", 1, 3)],
                 edges: vec![],
+                ..Default::default()
             },
         });
 
@@ -3174,6 +3319,7 @@ mod tests {
             extracted: ExtractedFile {
                 symbols: vec![make_sym(SymbolKind::Function, "fx_main", "fx_main", 1, 4)],
                 edges: vec![],
+                ..Default::default()
             },
         };
         db.apply_scan_batch(&[upd_shader], &[], "/repo", 2).unwrap();
@@ -3197,6 +3343,7 @@ mod tests {
                     line: 2,
                     receiver: None,
                 }],
+                ..Default::default()
             },
         };
         db.apply_scan_batch(&[upd_mod], &[], "/repo", 2).unwrap();
@@ -3217,6 +3364,7 @@ mod tests {
                     make_sym(SymbolKind::Function, "future_fn", "future_fn", 4, 6),
                 ],
                 edges: vec![],
+                ..Default::default()
             },
         };
         db.apply_scan_batch(&[added], &[], "/repo", 3).unwrap();
@@ -3248,6 +3396,7 @@ mod tests {
                 is_declaration: false,
             }],
             edges: vec![],
+            ..Default::default()
         };
         db.replace_file_data("src/lib.rs", Language::Rust, 1, 20, 3, &file)
             .unwrap();
@@ -3298,6 +3447,7 @@ mod tests {
                     is_declaration: false,
                 }],
                 edges: vec![],
+                ..Default::default()
             };
             db.replace_file_data("src/keep.rs", Language::Rust, 1, 20, 2, &f)
                 .unwrap();
@@ -3350,6 +3500,7 @@ mod tests {
                     is_declaration: false,
                 }],
                 edges: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3372,6 +3523,7 @@ mod tests {
                     is_declaration: false,
                 }],
                 edges: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3394,6 +3546,7 @@ mod tests {
                     is_declaration: false,
                 }],
                 edges: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3416,6 +3569,7 @@ mod tests {
                     is_declaration: false,
                 }],
                 edges: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3438,6 +3592,7 @@ mod tests {
                     is_declaration: false,
                 }],
                 edges: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3474,6 +3629,7 @@ mod tests {
                         receiver: None,
                     })
                     .collect(),
+                ..Default::default()
             },
         };
 
@@ -3594,7 +3750,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "10");
+        assert_eq!(ver, SCHEMA_VERSION);
 
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
@@ -3639,7 +3795,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "10");
+        assert_eq!(ver, SCHEMA_VERSION);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3677,7 +3833,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "10");
+        assert_eq!(ver, SCHEMA_VERSION);
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
 
@@ -3718,7 +3874,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "10");
+        assert_eq!(ver, SCHEMA_VERSION);
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
         assert_eq!(files["src/app.ts"].mtime_ns, 456);
@@ -3757,7 +3913,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "10");
+        assert_eq!(ver, SCHEMA_VERSION);
     }
 
     #[test]
@@ -3800,6 +3956,7 @@ mod tests {
             extracted: ExtractedFile {
                 symbols: vec![make_sym(SymbolKind::Function, "legacySum", "legacySum", 1, 3)],
                 edges: vec![],
+                ..Default::default()
             },
         };
         let ts_utils = PendingFileUpdate {
@@ -3811,6 +3968,7 @@ mod tests {
             extracted: ExtractedFile {
                 symbols: vec![make_sym(SymbolKind::Function, "formatVal", "formatVal", 1, 3)],
                 edges: vec![],
+                ..Default::default()
             },
         };
         let ts_utils_dts = PendingFileUpdate {
@@ -3832,6 +3990,7 @@ mod tests {
                     is_declaration: true,
                 }],
                 edges: vec![],
+                ..Default::default()
             },
         };
         let tsx_barrel = PendingFileUpdate {
@@ -3843,6 +4002,7 @@ mod tests {
             extracted: ExtractedFile {
                 symbols: vec![make_sym(SymbolKind::Function, "Card", "Card", 1, 3)],
                 edges: vec![],
+                ..Default::default()
             },
         };
         let other_nope = PendingFileUpdate {
@@ -3854,6 +4014,7 @@ mod tests {
             extracted: ExtractedFile {
                 symbols: vec![],
                 edges: vec![],
+                ..Default::default()
             },
         };
         let app_ts = PendingFileUpdate {
@@ -3908,6 +4069,7 @@ mod tests {
                         receiver: None,
                     },
                 ],
+                ..Default::default()
             },
         };
 
@@ -3977,6 +4139,7 @@ mod tests {
             extracted: ExtractedFile {
                 symbols: vec![make_sym(SymbolKind::Function, "debug", "debug", 1, 2)],
                 edges: vec![],
+                ..Default::default()
             },
         };
         let root_a = PendingFileUpdate {
@@ -4017,6 +4180,7 @@ mod tests {
                         receiver: None,
                     },
                 ],
+                ..Default::default()
             },
         };
         let test_unit = PendingFileUpdate {
@@ -4043,6 +4207,7 @@ mod tests {
                         receiver: None,
                     },
                 ],
+                ..Default::default()
             },
         };
 
@@ -4132,6 +4297,7 @@ mod tests {
                     5,
                 )],
                 edges: vec![],
+                ..Default::default()
             },
         };
         let extract_mod = PendingFileUpdate {
@@ -4149,6 +4315,7 @@ mod tests {
                     5,
                 )],
                 edges: vec![],
+                ..Default::default()
             },
         };
         let other_rs = PendingFileUpdate {
@@ -4160,6 +4327,7 @@ mod tests {
             extracted: ExtractedFile {
                 symbols: vec![make_sym(SymbolKind::Method, "missing", "Bar::missing", 1, 5)],
                 edges: vec![],
+                ..Default::default()
             },
         };
         let main_rs = PendingFileUpdate {
@@ -4193,6 +4361,7 @@ mod tests {
                         receiver: None,
                     },
                 ],
+                ..Default::default()
             },
         };
 
@@ -4247,6 +4416,7 @@ mod tests {
                 extracted: ExtractedFile {
                     symbols: vec![],
                     edges: vec![],
+                    ..Default::default()
                 },
             });
         }
@@ -4268,6 +4438,7 @@ mod tests {
                     6,
                 )],
                 edges: vec![],
+                ..Default::default()
             },
         };
         db.apply_scan_batch(&[query_rs_v2], &[], "/repo", 3).unwrap();
@@ -4396,6 +4567,7 @@ mod tests {
             let f = ExtractedFile {
                 symbols: vec![make_sym(SymbolKind::Function, "keep_me", "keep_me", 1, 3)],
                 edges: vec![],
+                ..Default::default()
             };
             db.replace_file_data("src/lib.rs", Language::Rust, 123456, 42, 3, &f)
                 .unwrap();
@@ -4411,7 +4583,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, "10");
+        assert_eq!(version, SCHEMA_VERSION);
 
         let files = db.get_all_files().unwrap();
         let rs = files.get("src/lib.rs").expect("existing file preserved");
@@ -4540,7 +4712,9 @@ mod tests {
             // What v9 stored: no receiver, and a link made from the name alone.
             db.conn
                 .execute_batch(
-                    "ALTER TABLE edges DROP COLUMN receiver;
+                    "DROP TABLE types;
+                     DROP INDEX idx_edges_receiver;
+                     ALTER TABLE edges DROP COLUMN receiver;
                      UPDATE edges SET confidence = 'exact',
                          dst_symbol_id = (SELECT id FROM symbols WHERE qualified_name = 'Motion::at')
                      WHERE dst_name = 'at';
