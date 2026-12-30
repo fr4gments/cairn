@@ -2020,7 +2020,7 @@ fn resolve_edges_incremental_in_tx(
                  JOIN files f ON f.id = s.file_id
                  WHERE s.name IN (SELECT name FROM _cairn_lookup_names)
                     OR s.qualified_name IN (SELECT name FROM _cairn_lookup_names)
-                 ORDER BY s.id ASC",
+                 ORDER BY f.path ASC, s.id ASC",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -2103,7 +2103,7 @@ fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
                         s.kind = 'mod' AND f.language = 'rust'
              FROM symbols s
              JOIN files f ON f.id = s.file_id
-             ORDER BY s.id ASC",
+             ORDER BY f.path ASC, s.id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((

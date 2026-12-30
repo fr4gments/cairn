@@ -312,20 +312,19 @@ impl Receivers<'_> {
         if !ty.wraps.is_empty() || path.is_empty() || member.is_empty() {
             return Ok(None);
         }
-        let mut name = join(path, "Target");
-        let mut target = self.rust_member_type(*file, path, &name)?;
-        if target.is_none() {
-            name = join(path, "^");
-            target = self.type_of(*file, &name)?.map(|ty| (*file, ty));
-        }
-        let Some((from, target)) = target else {
-            return Ok(None);
+        let target = match self.rust_member_type(*file, path, &join(path, "Target"))? {
+            Some(target) => Some(target),
+            None => {
+                let name = join(path, "^");
+                self.type_of(*file, &name)?
+                    .map(|ty| self.rust_declared(*file, &name, &ty, Look::Item, None))
+                    .transpose()?
+            }
         };
-        if !self.rust_members(*file, path, member)?.is_empty() {
+        if target.is_some() && !self.rust_members(*file, path, member)?.is_empty() {
             return Ok(None);
         }
-        self.rust_declared(from, &name, &target, Look::Item, None)
-            .map(Some)
+        Ok(target)
     }
 
     /// Method called on a type from outside: only a trait of the repository can provide it.
@@ -832,8 +831,7 @@ impl Receivers<'_> {
             _ => segment,
         };
         let name = join(path, wanted);
-        if let Some((from, ty)) = self.rust_member_type(file, path, &name)? {
-            let ty = self.rust_declared(from, &name, &ty, Look::Item, None)?;
+        if let Some(ty) = self.rust_member_type(file, path, &name)? {
             return Ok(match segment {
                 "[]" => match ty.wraps.strip_prefix('~') {
                     Some(wraps) => Type {
@@ -880,22 +878,26 @@ impl Receivers<'_> {
         Ok(unknown())
     }
 
-    /// Type of a member, wherever the `impl` block is.
-    fn rust_member_type(&self, file: i64, ty: &str, name: &str) -> Result<Option<(i64, String)>> {
-        if let Some(found) = self.type_of(file, name)? {
-            return Ok(Some((file, found)));
-        }
-        let others: Vec<(i64, String)> = {
+    /// Type of a member, wherever the `impl` block is. Unknown when several blocks (for example
+    /// those of two traits) do not agree.
+    fn rust_member_type(&self, file: i64, ty: &str, name: &str) -> Result<Option<Type>> {
+        let declared: Vec<(i64, String)> = {
             let mut stmt = self.types_by_name_stmt.borrow_mut();
             stmt.query_map(params![name], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?
         };
-        for (other, found) in others {
-            if self.language(other) == "rust" && self.is_same_type(other, file, ty)? == Some(true) {
-                return Ok(Some((other, found)));
+        let mut found: Option<Type> = None;
+        for (from, declared) in declared {
+            if self.language(from) != "rust" || self.is_same_type(from, file, ty)? != Some(true) {
+                continue;
+            }
+            let ty = self.rust_declared(from, name, &declared, Look::Item, None)?;
+            match &found {
+                Some(other) if *other != ty => return Ok(Some(unknown())),
+                _ => found = Some(ty),
             }
         }
-        Ok(None)
+        Ok(found)
     }
 
     /// True when a file declares this name, as something else than a module file.

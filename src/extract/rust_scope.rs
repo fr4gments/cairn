@@ -211,6 +211,7 @@ impl<'t, 's> RustScopes<'t, 's> {
                 if let Some(ty) = node.child_by_field_name("type") {
                     self.add_type_params(node);
                     self.add_self(node, ty);
+                    self.add_associated_types(node);
                     if self.text(ty).is_some_and(|text| text.contains("::")) {
                         self.implemented.push(ty);
                     }
@@ -335,6 +336,25 @@ impl<'t, 's> RustScopes<'t, 's> {
         for name in ["self", "Self"] {
             self.decls
                 .add(name, node.start_byte(), node.end_byte(), Def::Itself(ty));
+        }
+    }
+
+    /// `Self::Output` is the one of this `impl` block: the type may have others, one for each
+    /// trait that it implements.
+    fn add_associated_types(&mut self, block: Node<'t>) {
+        let Some(body) = block.child_by_field_name("body") else {
+            return;
+        };
+        let mut cursor = body.walk();
+        for item in body.named_children(&mut cursor) {
+            if item.kind() == "type_item"
+                && let (Some(name), Some(ty)) =
+                    (self.field(item, "name"), item.child_by_field_name("type"))
+            {
+                let (from, to) = (block.start_byte(), block.end_byte());
+                let name = format!("Self::{name}");
+                self.decls.add(&name, from, to, Def::Alias(ty));
+            }
         }
     }
 
@@ -635,7 +655,9 @@ impl<'t, 's> RustScopes<'t, 's> {
             if rank < entry.0 {
                 *entry = (rank, ty);
             } else if rank == entry.0 && entry.1 != ty {
-                entry.1 = None;
+                // `impl Mul<f32>` and `impl Mul<Mat>` do not give the same type.
+                let is_known = entry.1.is_some() && ty.is_some();
+                entry.1 = is_known.then(|| "?".to_string());
             }
         };
         // The file itself declares the name: an import of an inline module does not count.
@@ -784,6 +806,16 @@ impl<'t, 's> RustScopes<'t, 's> {
             return Ty::UNKNOWN;
         };
         let rest = |ty: Ty, segments: &[String]| segments.iter().fold(ty, |ty, s| ty.then(s));
+        if let ([of, name], others) = segments.split_at(segments.len().min(2))
+            && of == "Self"
+            && let name = format!("Self::{name}")
+            && let Some(Def::Alias(ty)) = self.decls.get(&name, pos)
+            && let ty = self.ty(*ty, budget)
+            // A tuple is described under the name of the type: `Motion::Item`.
+            && ty.known != Known::Nothing
+        {
+            return rest(ty, others);
+        }
         match first.as_str() {
             "crate" => rest(Ty::path("crate"), &segments[1..]),
             "self" if segments.len() > 1 => {

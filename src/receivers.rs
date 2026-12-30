@@ -75,7 +75,8 @@ impl<'a> Receivers<'a> {
             conn,
             type_stmt: prepare("SELECT type FROM types WHERE file_id = ?1 AND name = ?2")?,
             types_by_name_stmt: prepare(
-                "SELECT file_id, type FROM types WHERE name = ?1 ORDER BY file_id",
+                "SELECT t.file_id, t.type FROM types t JOIN files f ON f.id = t.file_id
+                 WHERE t.name = ?1 ORDER BY f.path",
             )?,
             symbol_stmt: prepare(
                 "SELECT id, 2 * is_declaration + (kind = 'fn') FROM symbols
@@ -88,13 +89,15 @@ impl<'a> Receivers<'a> {
                    AND NOT (s.kind IN ('type', 'const') AND coalesce(p.kind, '') IN ('impl', 'trait'))",
             )?,
             member_stmt: prepare(
-                "SELECT id, file_id, 2 * is_declaration + (kind = 'fn') FROM symbols
-                 WHERE qualified_name = ?1 ORDER BY id",
+                "SELECT s.id, s.file_id, 2 * s.is_declaration + (s.kind = 'fn')
+                 FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.qualified_name = ?1 ORDER BY f.path, s.id",
             )?,
             trait_stmt: prepare(
                 "SELECT s.id, p.name, s.is_declaration, p.kind = 'trait'
                  FROM symbols s JOIN symbols p ON p.id = s.parent_id
-                 WHERE s.name = ?1 AND p.kind IN ('trait', 'impl') ORDER BY s.id",
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.name = ?1 AND p.kind IN ('trait', 'impl') ORDER BY f.path, s.id",
             )?,
             // Among `impl Trait for ...`: how many, and how many for unknown types.
             implementors_stmt: prepare(
@@ -104,7 +107,8 @@ impl<'a> Receivers<'a> {
                  FROM symbols s WHERE s.qualified_name >= ?1 AND s.qualified_name < ?2",
             )?,
             files_stmt: prepare(
-                "SELECT DISTINCT file_id FROM symbols WHERE qualified_name = ?1 ORDER BY file_id",
+                "SELECT DISTINCT s.file_id, f.path FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.qualified_name = ?1 ORDER BY f.path",
             )?,
             file_by_path,
             file_info,
@@ -308,8 +312,8 @@ impl<'a> Receivers<'a> {
     fn load_zig_packages(&self) -> Result<HashMap<String, Vec<(i64, String)>>> {
         let mut packages: HashMap<String, Vec<(i64, String)>> = HashMap::new();
         let mut stmt = self.conn.prepare(
-            "SELECT substr(name, 2), file_id, type FROM types WHERE name >= '%' AND name < '&'
-             ORDER BY file_id, name",
+            "SELECT substr(t.name, 2), t.file_id, t.type FROM types t JOIN files f ON f.id = t.file_id
+             WHERE t.name >= '%' AND t.name < '&' ORDER BY f.path, t.name",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -914,6 +918,93 @@ fn f<T: Draw>(t: T, d: &dyn Draw, a: &A, i: impl Draw, p: std::path::PathBuf) {
                 "9 draw ambiguous src/draw.rs:f32::draw",
             ]
         );
+    }
+
+    #[test]
+    fn rust_associated_types_stay_in_their_block() {
+        let links = links_of_last(
+            "rust-assoc",
+            "rs",
+            &[
+                ("Cargo.toml", "[package]\nname = \"assoc\"\n"),
+                ("src/lib.rs", "pub mod area;\npub mod mesh;\npub mod ring;\npub mod user;\n"),
+                ("src/ring.rs", "pub struct Ring;\nimpl Ring { pub fn new() -> Self { Ring } }\n"),
+                (
+                    "src/area.rs",
+                    "use crate::ring::Ring;
+pub struct Area;
+impl Area { pub fn build(&self) {} }
+pub trait Measure { type Output; fn measure(&self) -> Self::Output; }
+impl Measure for Ring { type Output = Area; fn measure(&self) -> Self::Output { Area } }
+impl std::ops::Mul<f32> for Ring { type Output = Ring; fn mul(self, k: f32) -> Self::Output { self } }
+impl std::ops::Mul<Area> for Ring { type Output = Area; fn mul(self, a: Area) -> Self::Output { a } }
+",
+                ),
+                (
+                    "src/mesh.rs",
+                    "use crate::ring::Ring;
+pub struct Builder;
+impl Builder { pub fn build(&self) {} }
+pub trait Meshable { type Output; fn mesh(&self) -> Self::Output; }
+impl Meshable for Ring { type Output = Builder; fn mesh(&self) -> Self::Output { Builder } }
+",
+                ),
+                (
+                    "src/user.rs",
+                    "use crate::{area::*, mesh::*, ring::Ring};
+fn f(r: Ring, k: f32) {
+    r.mesh().build();
+    r.measure().build();
+    (r * k).build();
+}
+",
+                ),
+            ],
+        );
+        assert_eq!(
+            links,
+            [
+                "3 build exact src/mesh.rs:Builder::build",
+                "3 mesh exact src/mesh.rs:Ring::mesh",
+                "4 build exact src/area.rs:Area::build",
+                "4 measure exact src/area.rs:Ring::measure",
+                "5 build ambiguous src/area.rs:Area::build",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_guess_does_not_depend_on_the_order_of_the_scans() {
+        for (ext, text, call) in [
+            (
+                "rs",
+                "pub struct A;\nimpl A { pub fn at(&self) {} }\n",
+                "fn f() {\n    what!().at();\n}\n",
+            ),
+            (
+                "zig",
+                "pub const A = struct { pub fn at(_: A) void {} };\n",
+                "fn f(x: anytype) void {\n    x.at();\n}\n",
+            ),
+            (
+                "py",
+                "class A:\n    def at(self): pass\n",
+                "def f(x):\n    x.at()\n",
+            ),
+        ] {
+            let [a, b, user] = ["a", "b", "user"].map(|name| format!("{name}.{ext}"));
+            let mut repo = Repo::new("guess-order", ext, &[(&a, text), (&b, text), (&user, call)]);
+            let guess = repo.links(&user);
+            assert!(
+                guess[0].contains(&format!("at ambiguous {a}:")),
+                "{guess:?}"
+            );
+            repo.remove(&a);
+            assert!(repo.links(&user)[0].contains(&b));
+            repo.write(&a, text);
+            assert_eq!(repo.links(&user), guess);
+            repo.check_against_new_index(&user);
+        }
     }
 
     #[test]
