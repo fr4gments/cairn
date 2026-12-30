@@ -46,6 +46,9 @@ pub fn member(name: &Rc<str>, args: &Rc<Vec<Value>>, step: &str, is_call: bool) 
     let pair = |a: Value, b: Value| Value::outside("Tuple", vec![a, b]);
     let part = step.strip_prefix('#').and_then(|i| i.parse::<usize>().ok());
     match (&**name, step) {
+        ("Array" | "Tuple", "#await") => {
+            Value::outside(name, args.iter().map(awaited).collect::<Vec<_>>())
+        }
         ("Array", "[]") => arg(0),
         ("Array", _) if part.is_some() => arg(0),
         ("Array", "at" | "pop" | "shift" | "find" | "findLast") if is_call => arg(0),

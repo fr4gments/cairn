@@ -1976,6 +1976,236 @@ shared.at();
     }
 
     #[test]
+    fn ts_calls_link_only_to_what_they_are_made_on() {
+        let links = links_of_last(
+            "ts-recv",
+            "ts",
+            &[
+                (
+                    "src/motion.ts",
+                    "export interface Movable { at(): void; next?: Movable }
+export class Pool<T = unknown> {
+    items: T[] = [];
+    constructor(private readonly first: T) { this.first; }
+    at(): T { return this.first; }
+    each(run: (item: T, pool: this) => void): void {}
+}
+export class Motion {
+    static readonly zero = new Motion();
+    constructor(public pool: Pool<Tank>) {}
+    at(): this { return this; }
+    get later(): Promise<Motion> { return Promise.resolve(this); }
+}
+export class Tank { at(): void {} }
+export type Maybe<T> = T | null | undefined;
+export type Pair = readonly [Motion, Tank];
+export enum Way { Up, Down }
+export namespace Geo { export class Point { at(): void {} } }
+export function over(a: string): Motion;
+export function over(a: number): Tank;
+export function over(a: any): any { return a; }
+export function same<T extends Movable>(item: T): T { return item; }
+",
+                ),
+                (
+                    "src/index.ts",
+                    "export * from './motion';\nexport type { Tank as Held } from './motion';\n",
+                ),
+                (
+                    "src/use.ts",
+                    "import { Geo, Motion, over, same, Way, type Maybe, type Movable } from './motion';
+import type { Held, Pair } from '.';
+import { Buffer } from 'buffer';
+function a(motion: Motion, any: any, list: number[], bytes: Buffer, one: Movable) {
+    motion.at().at();
+    any.at(); list.at(0); bytes.at(0); 'text'.at(0);
+    one.at(); one.next?.at();
+    motion.pool.at().at();
+    motion.pool.items[0].at();
+    motion.pool.each((tank, pool) => { tank.at(); pool.at(); });
+}
+async function b(motion: Maybe<Motion>, held: Held, pair: Pair, both: Movable & { held: Held }) {
+    motion?.at(); motion!.at(); held.at();
+    pair[0].at(); pair[1].at();
+    const [first, second] = pair;
+    first.at(); second.at();
+    both.held.at(); both.at();
+    (await motion!.later).at();
+    Motion.zero.at(); new Geo.Point().at();
+    Way.Up.at();
+}
+function c<T extends Movable>(item: T, unknown: unknown, other: string | Held) {
+    item.at(); same(item).at(); same<Motion>(null!).at();
+    over('a').at();
+    (unknown as Held).at(); (<Motion>unknown).at(); (unknown satisfies unknown).at();
+    if (typeof other !== 'string') other.at();
+}
+abstract class Shape<T extends Movable, U> {
+    constructor(protected item: T, private readonly tank: Held, public free: U) {}
+    abstract at(): void;
+    go(this: Shape<T, U>) { this.at(); this.item.at(); this.tank.at(); this.free.at(); }
+    static of(shape: Shape<Motion, Held>) { shape.item.at(); shape.free.at(); }
+}
+",
+                ),
+            ],
+        );
+        assert_eq!(
+            links,
+            [
+                "5 at exact src/motion.ts:Motion::at",
+                "5 at exact src/motion.ts:Motion::at",
+                "6 at ambiguous src/use.ts:Shape::at",
+                "6 at external",
+                "6 at external",
+                "6 at external",
+                "7 at exact src/motion.ts:Movable::at",
+                "7 at exact src/motion.ts:Movable::at",
+                "8 at exact src/motion.ts:Tank::at",
+                "8 at exact src/motion.ts:Pool::at",
+                "9 at exact src/motion.ts:Tank::at",
+                "10 at exact src/motion.ts:Tank::at",
+                "10 at exact src/motion.ts:Pool::at",
+                "10 each exact src/motion.ts:Pool::each",
+                "13 at exact src/motion.ts:Motion::at",
+                "13 at exact src/motion.ts:Tank::at",
+                "14 at exact src/motion.ts:Motion::at",
+                "14 at exact src/motion.ts:Tank::at",
+                "16 at exact src/motion.ts:Motion::at",
+                "16 at exact src/motion.ts:Tank::at",
+                "17 at exact src/motion.ts:Tank::at",
+                "17 at exact src/motion.ts:Movable::at",
+                "18 at exact src/motion.ts:Motion::at",
+                "19 Point exact src/motion.ts:Geo::Point",
+                "19 at exact src/motion.ts:Motion::at",
+                "19 at exact src/motion.ts:Geo::Point::at",
+                "20 at ambiguous src/use.ts:Shape::at",
+                "23 at exact src/motion.ts:Movable::at",
+                "23 at ambiguous src/use.ts:Shape::at",
+                "23 at exact src/motion.ts:Motion::at",
+                "23 same exact src/motion.ts:same",
+                "24 at ambiguous src/motion.ts:Motion::at",
+                "24 over exact src/motion.ts:over",
+                "25 at exact src/motion.ts:Tank::at",
+                "25 at exact src/motion.ts:Motion::at",
+                "25 at ambiguous src/use.ts:Shape::at",
+                "26 at exact src/motion.ts:Tank::at",
+                "31 Shape::at exact src/use.ts:Shape::at",
+                "31 at exact src/motion.ts:Movable::at",
+                "31 at exact src/motion.ts:Tank::at",
+                "31 at ambiguous src/use.ts:Shape::at",
+                "32 at exact src/motion.ts:Motion::at",
+                "32 at exact src/motion.ts:Tank::at",
+            ]
+        );
+    }
+
+    #[test]
+    fn ts_functions_know_what_they_receive_from_where_they_are_given() {
+        let links = links_of_last(
+            "ts-given",
+            "ts",
+            &[
+                (
+                    "core.ts",
+                    "export class Motion { at() {} }
+export class Tank { at() {} }
+export type Step<T> = (item: T, count: number) => void;
+export interface Options<T> { on?: Step<T>; steps: { readonly [name: string]: Step<Tank> } }
+export function define<T>(options: Options<T>, last?: Step<Motion>): Options<T> { return options; }
+export class Runner { constructor(run: (motion: Motion) => void) {} }
+declare global {
+    interface Window { motion: Motion; make(): Tank }
+    var shared: Tank;
+    function build(): Motion;
+}
+",
+                ),
+                (
+                    "use.ts",
+                    "import { define, Runner, type Options, type Step, type Tank } from './core';
+import { outside } from 'outside';
+define<Tank>({ steps: { a(tank, count) { tank.at(); count.at(); }, 'b': tank => tank.at() } });
+define({ steps: {} }, function (motion) { motion.at(); });
+new Runner(motion => motion.at());
+const step: Step<Tank> = (tank) => { tank.at(); };
+const options: Options<Runner> = { steps: { a: tank => tank.at() }, on(runner) { runner.at(); } };
+const list = { a: (tank) => tank.at() } satisfies Options<Tank>['steps'];
+outside(motion => motion.at());
+window.motion.at(); window.make().at();
+shared.at(); build().at();
+",
+                ),
+            ],
+        );
+        assert_eq!(
+            links,
+            [
+                "3 at exact core.ts:Tank::at",
+                "3 at external",
+                "3 at exact core.ts:Tank::at",
+                "3 define exact core.ts:define",
+                "4 at exact core.ts:Motion::at",
+                "4 define exact core.ts:define",
+                "5 Runner exact core.ts:Runner",
+                "5 at exact core.ts:Motion::at",
+                "6 at exact core.ts:Tank::at",
+                "7 at exact core.ts:Tank::at",
+                "7 at ambiguous core.ts:Motion::at",
+                "8 at exact core.ts:Tank::at",
+                "9 at ambiguous core.ts:Motion::at",
+                "9 outside external",
+                "10 at exact core.ts:Motion::at",
+                "10 at exact core.ts:Tank::at",
+                "11 at exact core.ts:Tank::at",
+                "11 at exact core.ts:Motion::at",
+                "11 build exact core.ts:build",
+            ]
+        );
+    }
+
+    #[test]
+    fn ts_classes_keep_their_base_when_its_arguments_lead_back_to_them() {
+        let links = links_of_last(
+            "ts-base",
+            "ts",
+            &[
+                (
+                    "base.ts",
+                    "export abstract class Base<Out, In = Out> {
+    _out!: Out;
+    read(input: In): Out { return this._out; }
+    at() {}
+}
+export type OutOf<T extends Base<any>> = T['_out'];
+",
+                ),
+                (
+                    "list.ts",
+                    "import { Base, type OutOf } from './base';
+export class List<T extends Base<any>> extends Base<OutOf<List<T>>, OutOf<T>[]> {
+    constructor(private item: T) { super(); this.at(); this.item.at(); this.item.missing(); }
+    go(other: List<List<T>>) { this.read(null!); other.at(); other.item.at(); super.at(); }
+}
+",
+                ),
+            ],
+        );
+        assert_eq!(
+            links,
+            [
+                "3 List::at exact base.ts:Base::at",
+                "3 at exact base.ts:Base::at",
+                "3 missing unresolved",
+                "4 List::read exact base.ts:Base::read",
+                "4 at exact base.ts:Base::at",
+                "4 at exact base.ts:Base::at",
+                "4 at exact base.ts:Base::at",
+            ]
+        );
+    }
+
+    #[test]
     fn js_values_that_go_round_in_circles_end() {
         let count = 60;
         let mut text = String::new();

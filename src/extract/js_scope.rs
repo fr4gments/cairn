@@ -13,9 +13,12 @@
 //! - `%=<@Motion>`: what a field is given first, before something else;
 //! - `@~Motion`: a class of this name, wherever it is, named by a comment;
 //! - `%|<@A,@B>`: one or the other; `%&<@A,@B>`: both at once;
+//! - `%?<$T0,@Movable>`: a parameter of what is being read, and what any value for it must be;
 //! - `%null`: nothing, `%string`, `%number`: something that has no method of the repository;
 //! - `f(?)`: a call that receives something that it may give back;
-//! - `forEach#0.1`: second parameter of the function given as first argument;
+//! - `define#0`: what the first argument must be, `::#.1` the second parameter of a function, and
+//!   `forEach#0.1` the second parameter of the function given as first argument;
+//! - `#await`: an array whose promises are waited for;
 //! - a leading `=`: the thing itself (`=@make`) rather than what it is made of.
 
 use std::cell::{Cell, RefCell};
@@ -35,6 +38,8 @@ const EVAL_BUDGET: u32 = 96;
 /// Objects without a name described in one file, and members described in each.
 const MAX_OBJECTS: usize = 4000;
 const MAX_MEMBERS: usize = 200;
+/// Elements of an array that are looked at.
+const MAX_ELEMENTS: usize = 6;
 /// Name of the pseudo variable that holds the namespace around a node.
 const NAMESPACE: &str = "<namespace>";
 
@@ -51,10 +56,28 @@ enum Def<'t> {
     Alias(Node<'t>),
     /// `$T0`: parameter of a class or of an alias, `$F0`: of a function, then its constraint.
     TypeParam(String, Option<Node<'t>>),
+    /// `this` in a class that has parameters.
+    Class(String, Node<'t>),
     /// The object that holds a method.
     Object(Node<'t>),
     Value(Node<'t>),
     Opaque,
+}
+
+/// Where a function or an object is written, when that says what it is.
+#[derive(Clone)]
+struct Context<'t> {
+    from: From<'t>,
+    /// `handlers`, `walk` in `define({ handlers: { walk(motion) {} } })`.
+    keys: Rc<[String]>,
+}
+
+#[derive(Clone, Copy)]
+enum From<'t> {
+    /// Argument of a call or of a `new`.
+    Argument(Node<'t>, usize),
+    /// `const walk: Step = ...`
+    Type(Node<'t>),
 }
 
 #[derive(Default)]
@@ -65,8 +88,8 @@ struct Variable<'t> {
     value: Option<Node<'t>>,
     /// Values that it is given later.
     assigned: Vec<Node<'t>>,
-    /// The call that receives the function of which this is a parameter, and the places of both.
-    callback: Option<(Node<'t>, usize, usize)>,
+    /// Where the function of which this is a parameter is given, and the place of the parameter.
+    callback: Option<(Context<'t>, usize)>,
     is_parameter: bool,
     /// From the value to the variable: `[]`, `#0`, a member.
     steps: Vec<String>,
@@ -83,12 +106,14 @@ pub struct JsScopes<'t, 's> {
     returns: HashMap<usize, Vec<Node<'t>>>,
     comments: HashMap<usize, Node<'t>>,
     /// By function given to a call.
-    callbacks: HashMap<usize, (Node<'t>, usize)>,
+    contexts: HashMap<usize, Context<'t>>,
     /// Objects without a name, in the order in which they were met.
     objects: RefCell<Vec<Node<'t>>>,
     object_places: RefCell<HashMap<usize, usize>>,
     has_errors: bool,
     is_module: bool,
+    /// What follows is for the other declarations, and not for the calls.
+    writes_facts: bool,
     /// What is declared or imported at the top of the file.
     names: HashSet<String>,
     /// Names of the top of the file that are given something again.
@@ -148,11 +173,12 @@ impl<'t, 's> JsScopes<'t, 's> {
             assignments: Vec::new(),
             returns: HashMap::new(),
             comments: HashMap::new(),
-            callbacks: HashMap::new(),
+            contexts: HashMap::new(),
             objects: RefCell::default(),
             object_places: RefCell::default(),
             has_errors: root.has_error(),
             is_module: false,
+            writes_facts: false,
             names: HashSet::new(),
             replaced: Vec::new(),
         };
@@ -249,6 +275,7 @@ impl<'t, 's> JsScopes<'t, 's> {
                 self.hand_comment(node, node);
                 if let Some(path) = self.declare(node, place) {
                     self.add_fact(format!("{path}()"), Source::Return(node));
+                    self.add_param_types(node, &path);
                     if self.text_of(node, "name").is_some_and(starts_uppercase) {
                         // `function Motion() { this.cache = ...; }`
                         let this = Def::Text(format!("@{path}"));
@@ -263,8 +290,13 @@ impl<'t, 's> JsScopes<'t, 's> {
             }
             "function_signature" => {
                 if let Some(path) = self.declare(node, place) {
+                    if is_global(node) {
+                        let itself = Source::Text(format!("=@{path}"));
+                        self.add_fact(format!("window::{path}"), itself);
+                    }
                     self.add_type_params(node, 'F');
                     self.add_fact(format!("{path}()"), Source::Return(node));
+                    self.add_param_types(node, &path);
                 }
             }
             "function_expression" | "generator_function" => {
@@ -326,14 +358,35 @@ impl<'t, 's> JsScopes<'t, 's> {
                 }
             }
             "assignment_expression" => self.add_assignment(node, place),
-            "object" => inner.object = Some(node),
+            "object" => {
+                inner.object = Some(node);
+                self.hand_context(node);
+            }
+            "array" => self.hand_context(node),
+            "satisfies_expression" => {
+                if let (Some(value), Some(ty)) = (node.named_child(0), node.named_child(1)) {
+                    self.add_context(value, From::Type(ty), Rc::new([]));
+                }
+            }
+            "index_signature" => {
+                // `[K in keyof Motions]: ...`
+                let mut cursor = node.walk();
+                let clause = node
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() == "mapped_type_clause");
+                if let Some(name) = clause.and_then(|clause| self.text_of(clause, "name")) {
+                    let def = Def::TypeParam(UNKNOWN.to_string(), None);
+                    self.decls
+                        .add(name, node.start_byte(), node.end_byte(), def);
+                }
+            }
             "pair" => {
                 inner.object = place.object;
                 if let Some(value) = node.child_by_field_name("value") {
                     self.hand_comment(node, value);
                 }
             }
-            "call_expression" => self.add_callbacks(node),
+            "call_expression" | "new_expression" => self.add_callbacks(node),
             _ => {}
         }
         inner
@@ -565,6 +618,12 @@ impl<'t, 's> JsScopes<'t, 's> {
             return;
         };
         let path = join(&place.prefix, strip_quotes(self.text(name)));
+        if let Some((first, _)) = path.split_once('.')
+            && name.kind() != "string"
+        {
+            // `namespace a.b` is indexed under this name only.
+            self.add_fact(first.to_string(), Source::Text(UNKNOWN.to_string()));
+        }
         inner.prefix = Rc::from(path.as_str());
         inner.opens_namespace = true;
         if name.kind() != "string" {
@@ -589,8 +648,7 @@ impl<'t, 's> JsScopes<'t, 's> {
             self.decls.add("this", from, to, Def::Opaque);
             return;
         };
-        self.decls
-            .add("this", from, to, Def::Text(format!("@{path}")));
+        self.decls.add("this", from, to, this_of(node, &path));
         let mut cursor = node.walk();
         if let Some(heritage) = node
             .named_children(&mut cursor)
@@ -654,6 +712,7 @@ impl<'t, 's> JsScopes<'t, 's> {
                     self.add_type_params(member, 'F');
                 }
                 self.add_fact(format!("{owner}::{name}()"), Source::Return(member));
+                self.add_param_types(member, &join(owner, name));
             }
             "public_field_definition" | "field_definition" | "property_signature" => {
                 let name = member
@@ -673,6 +732,7 @@ impl<'t, 's> JsScopes<'t, 's> {
                 {
                     // Indexed as a method.
                     self.add_fact(format!("{owner}::{name}()"), Source::Return(function));
+                    self.add_param_types(function, &join(owner, name));
                     return;
                 }
                 let doc = self.doc_later(member);
@@ -741,15 +801,21 @@ impl<'t, 's> JsScopes<'t, 's> {
             self.add_fact(join(path, "^"), Source::Value(bases));
         }
         if let Some(body) = node.child_by_field_name("body") {
-            self.decls.add(
-                "this",
-                body.start_byte(),
-                body.end_byte(),
-                Def::Text(format!("@{path}")),
-            );
+            let (from, to) = (body.start_byte(), body.end_byte());
+            self.decls.add("this", from, to, this_of(node, path));
+            let is_window = path == "Window" && is_global(node);
             let mut cursor = body.walk();
             for member in body.named_children(&mut cursor) {
                 self.add_member(member, path);
+                if let Some(name) = self.text_of(member, "name").filter(|_| is_window) {
+                    self.add_fact(
+                        format!("window::{name}"),
+                        match member.child_by_field_name("type") {
+                            Some(ty) => Source::Type(ty),
+                            None => Source::Text(format!("=@Window::{name}")),
+                        },
+                    );
+                }
             }
         }
     }
@@ -798,22 +864,15 @@ impl<'t, 's> JsScopes<'t, 's> {
         inner.body = (node.start_byte(), node.end_byte());
         inner.block = inner.body;
         self.add_type_params(node, 'F');
-        let params: Vec<Node<'t>> = match node.child_by_field_name("parameter") {
-            Some(param) => vec![param],
-            None => match node.child_by_field_name("parameters") {
-                Some(params) => {
-                    let mut cursor = params.walk();
-                    params
-                        .named_children(&mut cursor)
-                        .filter(|param| param.kind() != "comment")
-                        .collect()
-                }
-                None => Vec::new(),
-            },
-        };
-        let callback = self.callbacks.get(&node.id()).copied();
+        if let Some(this) = params_with_this(node).find(is_this)
+            && let Some(ty) = this.child_by_field_name("type")
+        {
+            let (from, to) = inner.body;
+            self.decls.add("this", from + 1, to, Def::Alias(ty));
+        }
+        let callback = self.contexts.get(&node.id()).cloned();
         let has_doc = self.comments.contains_key(&node.id());
-        for (i, param) in params.into_iter().enumerate() {
+        for (i, param) in params_of(node).into_iter().enumerate() {
             let pattern = param.child_by_field_name("pattern").unwrap_or(param);
             let ty = param.child_by_field_name("type");
             let (pattern, value) = match pattern.kind() {
@@ -835,7 +894,7 @@ impl<'t, 's> JsScopes<'t, 's> {
                         doc: (ty.is_none() && has_doc && steps.is_empty())
                             .then(|| format!("{}/{name}", node.id())),
                         value,
-                        callback: callback.map(|(call, argument)| (call, argument, i)),
+                        callback: callback.clone().map(|context| (context, i)),
                         is_parameter: true,
                         steps: steps.to_vec(),
                         ..Variable::default()
@@ -974,6 +1033,10 @@ impl<'t, 's> JsScopes<'t, 's> {
             };
             self.hand_comment(node, declarator);
             let ty = declarator.child_by_field_name("type");
+            if let Some(ty) = ty.filter(|_| is_global(node) && pattern.kind() == "identifier") {
+                let name = self.text(pattern);
+                self.add_fact(format!("window::{name}"), Source::Type(ty));
+            }
             let value = declarator.child_by_field_name("value");
             let unwrapped = value.map(unwrap_expr);
             if let Some(value) = unwrapped {
@@ -1001,8 +1064,15 @@ impl<'t, 's> JsScopes<'t, 's> {
                     self.add_fact(mark, Source::Text(path));
                 } else {
                     self.add_fact(format!("{path}()"), Source::Return(value));
+                    self.add_param_types(value, &path);
+                    if let Some(ty) = declarator.child_by_field_name("type") {
+                        self.add_context(value, From::Type(ty), Rc::new([]));
+                    }
                 }
                 continue;
+            }
+            if let (Some(value), Some(ty)) = (unwrapped, ty) {
+                self.add_context(value, From::Type(ty), Rc::new([]));
             }
             let doc = self.doc_later(declarator);
             let prefix = Rc::clone(&place.prefix);
@@ -1131,15 +1201,66 @@ impl<'t, 's> JsScopes<'t, 's> {
             .filter(|argument| argument.kind() != "comment")
             .enumerate()
         {
-            let argument = unwrap_expr(argument);
-            if is_callable_expr(argument) {
-                self.callbacks.insert(argument.id(), (call, i));
+            self.add_context(argument, From::Argument(call, i), Rc::new([]));
+        }
+    }
+
+    fn add_context(&mut self, value: Node<'t>, from: From<'t>, keys: Rc<[String]>) {
+        let value = unwrap_expr(value);
+        if is_callable_expr(value) || matches!(value.kind(), "object" | "array") {
+            self.contexts.insert(value.id(), Context { from, keys });
+        }
+    }
+
+    /// What is said of an object is said of what it holds.
+    fn hand_context(&mut self, object: Node<'t>) {
+        let Some(Context { from, keys }) = self.contexts.get(&object.id()).cloned() else {
+            return;
+        };
+        if keys.len() >= 8 {
+            return;
+        }
+        let mut cursor = object.walk();
+        for member in object.named_children(&mut cursor) {
+            let (key, value) = match member.kind() {
+                "pair" => ("key", member.child_by_field_name("value")),
+                "method_definition" => ("name", Some(member)),
+                _ if object.kind() == "array" => ("", Some(member)),
+                _ => continue,
+            };
+            let key = self.member_name(member.child_by_field_name(key));
+            let key = key.filter(|key| !key.contains('#')).unwrap_or("[]");
+            let Some(value) = value else { continue };
+            let keys: Rc<[String]> = keys.iter().cloned().chain([key.to_string()]).collect();
+            if value.kind() == "method_definition" {
+                self.contexts.insert(value.id(), Context { from, keys });
+            } else {
+                self.add_context(value, from, keys);
+            }
+        }
+    }
+
+    /// `walk#0` is the type of the first parameter of `walk`, to know what the functions and the
+    /// objects that it is given receive.
+    fn add_param_types(&mut self, function: Node<'t>, path: &str) {
+        for (i, param) in params_of(function).into_iter().enumerate() {
+            let ty = param.child_by_field_name("type");
+            let inside = ty.and_then(|ty| ty.named_child(0));
+            let is_named = inside.is_some_and(|ty| {
+                !matches!(
+                    ty.kind(),
+                    "predefined_type" | "literal_type" | "array_type" | "tuple_type"
+                )
+            });
+            if let Some(ty) = ty.filter(|_| is_named) {
+                self.add_fact(format!("{path}#{i}"), Source::Type(ty));
             }
         }
     }
 
     /// See `ExtractedFile::types`. To call last: it describes the objects that were met.
     pub fn describe_types(&mut self) -> Vec<(String, String)> {
+        self.writes_facts = true;
         let mut found: HashMap<String, (String, Trust)> = HashMap::new();
         let mut modules: Vec<String> = Vec::new();
         // What the constructor gives first, and other methods change.
@@ -1151,7 +1272,12 @@ impl<'t, 's> JsScopes<'t, 's> {
                 (Some(place), _) => {
                     let (at, member) = place.split_once("::").unwrap_or((place, ""));
                     let at = at.parse().unwrap_or(0);
-                    Some((self.name("this", at, &budget), member))
+                    let mut this = self.name("this", at, &budget);
+                    if this.ends_with('>') {
+                        // `@Motion<$T0>`
+                        this.truncate(this.find('<').unwrap_or(0));
+                    }
+                    Some((this, member))
                 }
                 (_, Source::Member(owner, _)) => {
                     Some((self.value(*owner, &budget), fact.name.as_str()))
@@ -1345,14 +1471,8 @@ impl<'t, 's> JsScopes<'t, 's> {
         {
             return from_steps(ty);
         }
-        if let Some((call, argument, param)) = variable.callback
-            && let Some(function) = call.child_by_field_name("function")
-        {
-            let callee = self.value(function, budget);
-            if callee != UNKNOWN && !callee.ends_with([')', '>', ']', '"']) {
-                return from_steps(format!("{callee}#{argument}.{param}"));
-            }
-            return UNKNOWN.to_string();
+        if let Some((context, param)) = &variable.callback {
+            return from_steps(self.given(context, *param, budget));
         }
         // The value of a parameter is only used when it is missing: another function or another
         // object may be given.
@@ -1370,6 +1490,39 @@ impl<'t, 's> JsScopes<'t, 's> {
             ty = union(assigned.map(|value| self.value(*value, budget)).collect());
         }
         from_steps(ty)
+    }
+
+    /// Parameter `param` of a function, from the place where it is given.
+    fn given(&self, context: &Context<'t>, param: usize, budget: &Cell<u32>) -> String {
+        let ty = match context.from {
+            From::Argument(call, argument) => {
+                let is_new = call.kind() == "new_expression";
+                let field = if is_new { "constructor" } else { "function" };
+                let callee = match call.child_by_field_name(field) {
+                    Some(function) => self.value(function, budget),
+                    None => return UNKNOWN.to_string(),
+                };
+                if callee == UNKNOWN || callee == NULL || callee.ends_with([')', '>', ']', '"']) {
+                    return UNKNOWN.to_string();
+                }
+                let generics = call
+                    .child_by_field_name("type_arguments")
+                    .map_or(String::new(), |generics| self.arguments(generics, budget));
+                let callee = if is_new {
+                    format!("{callee}{generics}::constructor#{argument}")
+                } else {
+                    format!("{callee}#{argument}")
+                };
+                let generics = if is_new { "" } else { generics.as_str() };
+                if context.keys.is_empty() {
+                    return format!("{callee}.{param}{generics}");
+                }
+                format!("{callee}{generics}")
+            }
+            From::Type(ty) => self.ty(ty, budget),
+        };
+        let ty = context.keys.iter().fold(ty, |ty, key| then(&ty, key));
+        then(&ty, &format!("#.{param}"))
     }
 
     /// Type given by a comment: `node`, or `node/name` for a parameter.
@@ -1460,8 +1613,22 @@ impl<'t, 's> JsScopes<'t, 's> {
             Def::Text(text) => text.clone(),
             Def::Variable(variable) => self.variable(*variable, budget),
             Def::Alias(ty) => self.ty(*ty, budget),
-            Def::TypeParam(_, Some(constraint)) => self.ty(*constraint, budget),
-            Def::TypeParam(param, None) => param.clone(),
+            Def::TypeParam(param, Some(constraint)) if !self.writes_facts => {
+                match self.ty(*constraint, budget) {
+                    ty if ty == UNKNOWN => param.clone(),
+                    ty => format!("%?<{param},{ty}>"),
+                }
+            }
+            Def::TypeParam(param, _) => param.clone(),
+            Def::Class(path, params) => {
+                let mut cursor = params.walk();
+                let params: Vec<String> = params
+                    .named_children(&mut cursor)
+                    .filter_map(|param| self.text_of(param, "name"))
+                    .map(|name| self.type_name(name, params.start_byte(), budget))
+                    .collect();
+                format!("@{path}<{}>", params.join(","))
+            }
             Def::Object(object) => self.object(*object),
             Def::Value(value) => self.value(*value, budget),
             Def::Opaque => UNKNOWN.to_string(),
@@ -1503,8 +1670,14 @@ impl<'t, 's> JsScopes<'t, 's> {
             None => UNKNOWN.to_string(),
         };
         match node.kind() {
-            "type_annotation" | "parenthesized_type" | "readonly_type" | "optional_type"
-            | "type_arguments" => inside(),
+            "type_annotation"
+            | "parenthesized_type"
+            | "readonly_type"
+            | "optional_type"
+            | "type_arguments"
+            | "opting_type_annotation"
+            | "omitting_type_annotation"
+            | "adding_type_annotation" => inside(),
             "rest_type" => then(&inside(), "[]"),
             "predefined_type" => match self.text(node) {
                 "any" | "unknown" | "object" => UNKNOWN.to_string(),
@@ -1563,12 +1736,9 @@ impl<'t, 's> JsScopes<'t, 's> {
                     None => UNKNOWN.to_string(),
                 };
                 let mut parts = vec![returned];
-                if let Some(params) = node.child_by_field_name("parameters") {
-                    let mut cursor = params.walk();
-                    for param in params.named_children(&mut cursor) {
-                        let ty = param.child_by_field_name("type");
-                        parts.push(ty.map_or(UNKNOWN.to_string(), |ty| self.ty(ty, budget)));
-                    }
+                for param in params_of(node) {
+                    let ty = param.child_by_field_name("type");
+                    parts.push(ty.map_or(UNKNOWN.to_string(), |ty| self.ty(ty, budget)));
                 }
                 format!("%fn<{}>", parts.join(","))
             }
@@ -1608,7 +1778,7 @@ impl<'t, 's> JsScopes<'t, 's> {
     /// `<@Motion,%string>`
     fn arguments(&self, node: Node<'t>, budget: &Cell<u32>) -> String {
         let mut cursor = node.walk();
-        let arguments: Vec<String> = node
+        let mut arguments: Vec<String> = node
             .named_children(&mut cursor)
             .filter(|child| child.kind() != "comment")
             .map(|child| match child.kind() {
@@ -1619,6 +1789,13 @@ impl<'t, 's> JsScopes<'t, 's> {
                 _ => self.ty(child, budget),
             })
             .collect();
+        // The name in front is worth more than what it is given.
+        while arguments.iter().map(String::len).sum::<usize>() > MAX_TYPE_CHARS / 2
+            && let Some(longest) = arguments.iter_mut().max_by_key(|argument| argument.len())
+            && longest != UNKNOWN
+        {
+            *longest = UNKNOWN.to_string();
+        }
         format!("<{}>", arguments.join(","))
     }
 
@@ -1689,12 +1866,21 @@ impl<'t, 's> JsScopes<'t, 's> {
             }
             "subscript_expression" => {
                 let object = value_of(child("object"));
-                match child("index").filter(|index| index.kind() == "string") {
-                    Some(index) => match self.member_name(Some(index)) {
-                        Some(name) => then(&object, name),
-                        None => UNKNOWN.to_string(),
-                    },
-                    None => then(&object, "[]"),
+                match child("index") {
+                    Some(index) if index.kind() == "string" => {
+                        match self.member_name(Some(index)) {
+                            Some(name) => then(&object, name),
+                            None => UNKNOWN.to_string(),
+                        }
+                    }
+                    // `pair[1]`
+                    Some(index) if index.kind() == "number" => {
+                        match self.text(index).parse::<u32>() {
+                            Ok(place) => then(&object, &format!("#{place}")),
+                            Err(_) => then(&object, "[]"),
+                        }
+                    }
+                    _ => then(&object, "[]"),
                 }
             }
             "call_expression" => self.call(node, budget),
@@ -1736,16 +1922,28 @@ impl<'t, 's> JsScopes<'t, 's> {
             "update_expression" | "augmented_assignment_expression" => NUMBER.to_string(),
             "array" => {
                 let mut cursor = node.walk();
-                let element = node
-                    .named_children(&mut cursor)
-                    .find(|child| child.kind() != "comment");
-                match element {
-                    Some(element) if element.kind() == "spread_element" => {
-                        let list = value_of(element.named_child(0));
-                        format!("%Array<{}>", then(&list, "[]"))
-                    }
-                    Some(element) => format!("%Array<{}>", self.value(element, budget)),
-                    None => "%Array".to_string(),
+                let mut elements = Vec::new();
+                let mut has_list = false;
+                for element in node.named_children(&mut cursor).take(MAX_ELEMENTS) {
+                    let ty = match element.kind() {
+                        "comment" => continue,
+                        "spread_element" => {
+                            has_list = true;
+                            then(&value_of(element.named_child(0)), "[]")
+                        }
+                        _ => self.value(element, budget),
+                    };
+                    elements.push(ty);
+                }
+                let is_pair = !has_list
+                    && node.named_child_count() <= MAX_ELEMENTS
+                    && elements.iter().any(|element| *element != elements[0]);
+                if elements.is_empty() {
+                    "%Array".to_string()
+                } else if is_pair {
+                    format!("%Tuple<{}>", elements.join(","))
+                } else {
+                    format!("%Array<{}>", union(elements))
                 }
             }
             "object" => self.object(node),
@@ -1824,7 +2022,7 @@ impl<'t, 's> JsScopes<'t, 's> {
             "Promise.resolve" => {
                 return format!("%Promise<{}>", then(&value_of(0), "await"));
             }
-            "Promise.all" => return "%Promise".to_string(),
+            "Promise.all" => return format!("%Promise<{}>", then(&value_of(0), "#await")),
             "Array.from" | "JSON.parse" | "Object.create" | "Object.fromEntries"
             | "Reflect.construct" | "Promise.race" | "Promise.any" | "Reflect.get" => {
                 return UNKNOWN.to_string();
@@ -1935,6 +2133,45 @@ fn short(ty: String) -> String {
     } else {
         ty
     }
+}
+
+fn this_of<'t>(class: Node<'t>, path: &str) -> Def<'t> {
+    match class.child_by_field_name("type_parameters") {
+        Some(params) => Def::Class(path.to_string(), params),
+        None => Def::Text(format!("@{path}")),
+    }
+}
+
+/// Declared in `declare global { ... }`.
+fn is_global(node: Node<'_>) -> bool {
+    let block = node.parent().filter(|n| n.kind() == "statement_block");
+    block
+        .and_then(|block| block.parent())
+        .is_some_and(|parent| parent.kind() == "ambient_declaration")
+}
+
+fn params_of(function: Node<'_>) -> Vec<Node<'_>> {
+    params_with_this(function)
+        .filter(|param| !is_this(param))
+        .collect()
+}
+
+fn params_with_this(function: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let mut found = Vec::new();
+    if let Some(param) = function.child_by_field_name("parameter") {
+        found.push(param);
+    } else if let Some(params) = function.child_by_field_name("parameters") {
+        let mut cursor = params.walk();
+        let params = params.named_children(&mut cursor);
+        found.extend(params.filter(|param| param.kind() != "comment"));
+    }
+    found.into_iter()
+}
+
+/// `function go(this: Motion, at: number)`
+fn is_this(param: &Node<'_>) -> bool {
+    let pattern = param.child_by_field_name("pattern");
+    pattern.is_some_and(|pattern| pattern.kind() == "this")
 }
 
 fn first_part(node: Node<'_>) -> Option<Node<'_>> {

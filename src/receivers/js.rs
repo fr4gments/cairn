@@ -426,6 +426,12 @@ impl Receivers<'_> {
                     match first.name.as_str() {
                         "|" => Value::many(true, args),
                         "&" => Value::many(false, args),
+                        "?" => match &args[..] {
+                            // In the class itself: `motion.at()` where `motion: T`.
+                            [Value::Unknown, any] if self.js.followed.is_empty() => any.clone(),
+                            [given, ..] => given.clone(),
+                            [] => Value::Unknown,
+                        },
                         "=" => {
                             let mut args = args;
                             if keeps {
@@ -524,15 +530,20 @@ impl Receivers<'_> {
         params: Params,
         keeps_name: bool,
     ) -> Result<Value> {
-        if step.name.contains('#') {
-            // `make(motion => ...)`: nothing says what `make` gives to it.
-            return Ok(Value::Unknown);
+        if let Some((function, place)) = split_param(&step.name) {
+            let function = self.js_name(file, scope, &Step::member(function), params, true)?;
+            let args = self.js_args(file, step, params)?;
+            return self.js_param(&function, place, &args);
         }
         if let Some(name) = step.name.strip_prefix('~') {
             let args = self.js_args(file, step, params)?;
             return self.js_named_class(file, name, args);
         }
-        let args = Rc::new(self.js_args(file, step, params)?);
+        let args = match step.name.starts_with('{') {
+            // An object type sees the parameters of the type that holds it.
+            true => Rc::new(params.of_class.to_vec()),
+            false => Rc::new(self.js_args(file, step, params)?),
+        };
         let mut level = scope;
         loop {
             let path = join(level, &step.name);
@@ -680,10 +691,15 @@ impl Receivers<'_> {
         };
         let given = [params.of_class.to_vec(), params.of_function.to_vec()];
         let key = (file, name.to_string(), given, keeps_name);
-        let value = self
-            .js
-            .followed
-            .follow(key, || self.js_eval(file, &ty, params, keeps_name));
+        let value = self.js.followed.follow(key, || {
+            if ty.starts_with(['"', '=']) && !params.of_class.is_empty() {
+                // `import type { Motion }`, then `Motion<T>`.
+                let mut expr = TypeExpr::parse(ty.trim_start_matches('='));
+                expr.hand_params(params.of_class.len());
+                return self.js_walk(file, &expr, params, keeps_name);
+            }
+            self.js_eval(file, &ty, params, keeps_name)
+        });
         value.map(Some)
     }
 
@@ -765,6 +781,9 @@ impl Receivers<'_> {
         params: Params,
         keeps_name: bool,
     ) -> Result<Value> {
+        if let Some(param) = step.name.strip_prefix("#.") {
+            return self.js_given(value, param);
+        }
         if let Value::Many { is_union, of } = value {
             let mut values = Vec::new();
             for part in of.iter() {
@@ -796,7 +815,7 @@ impl Receivers<'_> {
                     of_class: args,
                     of_function: &[],
                 };
-                let bases = self.js_fact(*file, &join(path, "^"), params, false)?;
+                let bases = self.js_bases(*file, path, params)?;
                 return Ok(match bases {
                     Some(base) if base.is_outside() => Value::outside("base", Vec::new()),
                     base => base.unwrap_or(Value::Unknown),
@@ -804,16 +823,17 @@ impl Receivers<'_> {
             }
             _ => {}
         }
-        if let Some((function, place)) = step.name.rsplit_once('#').filter(|(f, _)| !f.is_empty())
-            && let Some((_, param)) = place.split_once('.')
-        {
-            let param = param.parse().unwrap_or(usize::MAX);
-            return Ok(match value {
-                Value::Outside { name, args } => {
-                    js_lib::callback_param(name, args, function, param)
-                }
-                _ => Value::Unknown,
-            });
+        if let Some((function, place)) = split_param(&step.name) {
+            if let (Value::Outside { name, args }, Some((_, param))) =
+                (value, place.split_once('.'))
+                && &**name != "fn"
+            {
+                let param = param.parse().unwrap_or(usize::MAX);
+                return Ok(js_lib::callback_param(name, args, function, param));
+            }
+            let function = self.js_step(file, value, &Step::member(function), params, true)?;
+            let args = self.js_args(file, step, params)?;
+            return self.js_param(&function, place, &args);
         }
         let args = self.js_args(file, step, params)?;
         let member = match value {
@@ -829,7 +849,13 @@ impl Receivers<'_> {
                 });
             }
             Value::Module(module) => {
-                self.js_export(*module, &step.name, keeps_name || step.is_call)?
+                let none = Rc::new(Vec::new());
+                let args = if step.is_call {
+                    &none
+                } else {
+                    &Rc::new(args.clone())
+                };
+                self.js_export(*module, &step.name, args, keeps_name || step.is_call)?
             }
             Value::Decl {
                 file,
@@ -854,6 +880,76 @@ impl Receivers<'_> {
         Ok(member)
     }
 
+    /// What `function` receives at this place: `0`, or `0.1` for the second parameter of the
+    /// function that it receives there.
+    fn js_param(&self, function: &Value, place: &str, args: &[Value]) -> Result<Value> {
+        let (place, param) = match place.split_once('.') {
+            Some((place, param)) => (place, Some(param)),
+            None => (place, None),
+        };
+        let ty = match function {
+            Value::Decl {
+                file,
+                path,
+                args: of_class,
+            } => {
+                let params = Params {
+                    of_class,
+                    of_function: args,
+                };
+                self.js_fact(*file, &format!("{path}#{place}"), params, false)?
+                    .unwrap_or(Value::Unknown)
+            }
+            other => self.js_given(other, place)?,
+        };
+        match param {
+            Some(param) => self.js_given(&ty, param),
+            None => Ok(ty),
+        }
+    }
+
+    /// Parameter `param` of a function of type `ty`.
+    fn js_given(&self, ty: &Value, param: &str) -> Result<Value> {
+        let is_function = |ty: &Value| matches!(ty, Value::Outside { name, .. } if &**name == "fn");
+        Ok(match ty {
+            Value::Outside { args, .. } if is_function(ty) => {
+                let place = param.parse::<usize>().map_or(usize::MAX, |i| i + 1);
+                args.get(place).cloned().unwrap_or(Value::Unknown)
+            }
+            Value::Decl { .. } => self.js_param(ty, param, &[])?,
+            Value::Many { of, .. } => {
+                // `Step | StepOptions`: only one of them is a function.
+                let mut given = Vec::new();
+                for part in of.iter().filter(|part| is_function(part)) {
+                    given.push(self.js_given(part, param)?);
+                }
+                match given.is_empty() {
+                    true => Value::Unknown,
+                    false => Value::many(true, given),
+                }
+            }
+            // `React.FC<Props>`
+            Value::Outside { name, args } if &**name == "\"react\"" && param == "0" => {
+                args.first().cloned().unwrap_or(Value::Unknown)
+            }
+            _ => Value::Unknown,
+        })
+    }
+
+    /// What a class or an interface extends.
+    fn js_bases(&self, file: i64, path: &str, params: Params) -> Result<Option<Value>> {
+        let name = join(path, "^");
+        let bases = self.js_fact(file, &name, params, false)?;
+        if bases != Some(Value::Unknown) {
+            return Ok(bases);
+        }
+        // `class Motion<T> extends Base<Part<Motion<T>>>`: the class is known, not its arguments.
+        let fact = self.type_of(file, &name)?.unwrap_or_default();
+        let mut expr = TypeExpr::parse(&fact);
+        expr.forget_params();
+        self.js_walk(file, &expr, NO_PARAMS, false).map(Some)
+    }
+
     fn js_member(
         &self,
         file: i64,
@@ -869,6 +965,8 @@ impl Receivers<'_> {
         }
         let mut is_unknown = false;
         let mut is_outside = false;
+        // `[name: string]: Motion`
+        let mut any_member = None;
         let mut owners = vec![(file, Rc::clone(path), Rc::clone(args))];
         let mut next = 0;
         while let Some((file, path, args)) = owners.get(next).cloned() {
@@ -883,11 +981,14 @@ impl Receivers<'_> {
             {
                 return Ok(Found::Value(value));
             }
+            if any_member.is_none() {
+                any_member = self.js_held(file, &join(&path, "[]"), &args, false)?;
+            }
             let params = Params {
                 of_class: &args,
                 of_function: &[],
             };
-            let bases = self.js_fact(file, &join(&path, "^"), params, false)?;
+            let bases = self.js_bases(file, &path, params)?;
             let bases = match bases {
                 Some(Value::Many { of, .. }) => of.to_vec(),
                 Some(base) => vec![base],
@@ -902,7 +1003,8 @@ impl Receivers<'_> {
                         }
                     }
                     Value::Module(module) => {
-                        if let Some(value) = self.js_export(module, name, keeps_name)? {
+                        let none = Rc::new(Vec::new());
+                        if let Some(value) = self.js_export(module, name, &none, keeps_name)? {
                             return Ok(Found::Value(value));
                         }
                     }
@@ -913,6 +1015,9 @@ impl Receivers<'_> {
         }
         if is_unknown {
             return Ok(Found::Unknown);
+        }
+        if let Some(value) = any_member {
+            return Ok(Found::Value(value));
         }
         let is_enum = self
             .js_symbols(file, path)?
@@ -935,20 +1040,29 @@ impl Receivers<'_> {
     }
 
     /// What a module exports under this name.
-    fn js_export(&self, module: i64, name: &str, keeps_name: bool) -> Result<Option<Value>> {
+    fn js_export(
+        &self,
+        module: i64,
+        name: &str,
+        args: &Rc<Vec<Value>>,
+        keeps_name: bool,
+    ) -> Result<Option<Value>> {
         let exported = format!("^{name}");
-        let none = Rc::new(Vec::new());
+        let params = Params {
+            of_class: args,
+            of_function: &[],
+        };
         let mut modules = vec![module];
         let mut next = 0;
         while let Some(&module) = modules.get(next) {
             next += 1;
-            if let Some(value) = self.js_fact(module, &exported, NO_PARAMS, keeps_name)? {
+            if let Some(value) = self.js_fact(module, &exported, params, keeps_name)? {
                 return Ok(Some(value));
             }
             if name == "default" {
                 break;
             }
-            if let Some(value) = self.js_held(module, name, &none, keeps_name)? {
+            if let Some(value) = self.js_held(module, name, args, keeps_name)? {
                 return Ok(Some(value));
             }
             // `export * from './motion.js';`
@@ -1184,6 +1298,13 @@ impl Receivers<'_> {
         }
         Ok(self.js.derived.get_or_init(|| derived))
     }
+}
+
+/// `forEach` and `0.1` for `forEach#0.1`; nothing for the private member `#run`.
+fn split_param(name: &str) -> Option<(&str, &str)> {
+    let (function, place) = name.rsplit_once('#')?;
+    let is_place = place.starts_with(|c: char| c.is_ascii_digit());
+    (!function.is_empty() && is_place).then_some((function, place))
 }
 
 /// `run@12`: a function declared in another one.

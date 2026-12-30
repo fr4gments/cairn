@@ -67,6 +67,34 @@ impl TypeExpr {
             .filter(|_| rest.is_empty())
             .unwrap_or(Self::UNKNOWN)
     }
+
+    /// `Motion` for `Motion<Pool>`.
+    pub fn forget_params(&mut self) {
+        let is_group = self.root == Root::Outside;
+        for step in &mut self.steps {
+            if is_group && matches!(step.name.as_str(), "|" | "&") {
+                step.args.iter_mut().for_each(Self::forget_params);
+            } else {
+                step.args.clear();
+            }
+        }
+    }
+
+    /// Gives the parameters of the class to a name that has none of its own.
+    pub fn hand_params(&mut self, count: usize) {
+        if let Some(last) = self.steps.last_mut()
+            && last.args.is_empty()
+            && !last.is_call
+        {
+            last.args = (0..count)
+                .map(|i| Self {
+                    pointers: 0,
+                    root: Root::Param(format!("T{i}")),
+                    steps: Vec::new(),
+                })
+                .collect();
+        }
+    }
 }
 
 fn parse(rest: &mut &str, nesting: u32) -> Option<TypeExpr> {

@@ -73,7 +73,6 @@ fn extract_with_grammar(
         file: ExtractedFile::default(),
         seen_edges: HashSet::new(),
         scopes: JsScopes::collect(tree.root_node(), source),
-        follows_types: lang_label == "JavaScript",
     };
     collector.walk_iterative(tree.root_node());
     collector.file.types = collector.scopes.describe_types();
@@ -101,8 +100,6 @@ struct JsCollector<'a, 'tree> {
     file: ExtractedFile,
     seen_edges: HashSet<EdgeKey>,
     scopes: JsScopes<'tree, 'a>,
-    /// The calls of TypeScript files are still linked by name.
-    follows_types: bool,
 }
 
 impl<'a, 'tree> JsCollector<'a, 'tree> {
@@ -1229,7 +1226,6 @@ impl<'a, 'tree> JsCollector<'a, 'tree> {
         line: u32,
         receiver: Option<String>,
     ) {
-        let receiver = receiver.filter(|_| self.follows_types);
         let key = (src_symbol_index, kind, dst_name.clone(), line, receiver.clone());
         if self.seen_edges.insert(key) {
             self.file.edges.push(ExtractedEdge {

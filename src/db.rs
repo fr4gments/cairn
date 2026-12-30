@@ -15,8 +15,8 @@ use crate::receivers::{
     Link, Receivers, declaration_marks, extend_changed_names, load_packages, names_in,
 };
 
-const SCHEMA_VERSION: &str = "14";
-const SCHEMA_VERSION_NUM: u32 = 14;
+const SCHEMA_VERSION: &str = "15";
+const SCHEMA_VERSION_NUM: u32 = 15;
 
 /// Incoming edges of a symbol. The unary `+` keeps SQLite off the low-selectivity `kind` and
 /// `dst_symbol_id IS NULL` indexes: without it, each lookup reads most of the edges table
@@ -346,6 +346,8 @@ impl Database {
                 (13, "cpp"),
                 (14, "javascript"),
                 (14, "typescript"),
+                (15, "javascript"),
+                (15, "typescript"),
             ] {
                 if from < since {
                     tx.execute("UPDATE files SET mtime_ns = -1 WHERE language = ?1", [language])?;
@@ -4973,6 +4975,52 @@ mod tests {
         let files = db.get_all_files().unwrap();
         assert_eq!(files["a.js"].mtime_ns, -1);
         assert_eq!(files["motion.ts"].mtime_ns, -1);
+        assert_eq!(files["a.rs"].mtime_ns, rust_mtime);
+
+        crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
+        let mut links: Vec<_> = call_links(&db).into_iter().map(|l| (l.1, l.3)).collect();
+        links.dedup();
+        assert_eq!(links, [(4, "exact".to_string()), (5, "external".to_string())]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrating_v14_to_v15_relinks_ts_calls_on_next_scan() {
+        let dir = std::env::temp_dir().join(format!("cairn-mig-v14-v15-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("a.ts"),
+            "import { Motion } from './motion';\nimport np from 'numpy';\n\
+             export function go() {\n    new Motion().at();\n    np.at();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("motion.js"), "export class Motion { at() {} }\n").unwrap();
+        std::fs::write(repo.join("a.rs"), "fn keep() {}\n").unwrap();
+        let db_path = dir.join("v14.db");
+        let rust_mtime = {
+            let mut db = Database::open(&db_path).unwrap();
+            crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
+            // What v14 stored: links made from the name alone.
+            db.conn
+                .execute_batch(
+                    "DELETE FROM types;
+                     UPDATE edges SET confidence = 'exact', receiver = NULL,
+                         dst_symbol_id = (SELECT id FROM symbols WHERE qualified_name = 'Motion::at')
+                     WHERE dst_name = 'at';
+                     UPDATE meta SET value = '14' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+            db.get_all_files().unwrap()["a.rs"].mtime_ns
+        };
+
+        let mut db = Database::open(&db_path).unwrap();
+        assert!(schema_is_current(&db.conn).unwrap());
+        let files = db.get_all_files().unwrap();
+        assert_eq!(files["a.ts"].mtime_ns, -1);
+        assert_eq!(files["motion.js"].mtime_ns, -1);
         assert_eq!(files["a.rs"].mtime_ns, rust_mtime);
 
         crate::scanner::scan_repo(&repo, &mut db, false).unwrap();

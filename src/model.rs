@@ -276,7 +276,7 @@ pub struct ExtractedEdge {
     /// - `@a::Pool/`: no object, the call is made there (`at()`);
     /// - `@a::Motion::`: the class or namespace is written in the call (`Motion::at()`).
     ///
-    /// JavaScript (see `extract/js_scope.rs`):
+    /// JavaScript and TypeScript (see `extract/js_scope.rs`):
     /// - `@Motion::cache`, `"./motion.js"::Motion`: a path from a declaration of the file, or from
     ///   another module; `%Array<@Motion>`: something of the language;
     /// - `=@make`: no object, this is what is called (`make()`, `new Motion()`, `<Motion />`);
