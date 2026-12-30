@@ -72,7 +72,7 @@ One Rust binary that indexes your repository into SQLite and gives short answers
 ## Status (v0.9)
 
 Supported languages:
-- **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting, `f::<T>()` turbofish calls, and `module::fn()`, `crate::`, `super::`, `self::` paths), `use` imports, and `include_*!` links.
+- **Rust** (`.rs`) — structs, enums, traits, impls, functions, methods, consts, statics, modules, macros, type aliases, calls (with `Self::` rewriting, `f::<T>()` turbofish calls, and `module::fn()`, `crate::`, `super::`, `self::` paths), method calls linked through the type of the object (parameters, fields, returned types, aliases, `Option`/`Vec`/`Mutex`... contents, traits, `Deref`), `use` imports (`pub use` and `*` included, across the crates of a workspace), and `include_*!` links.
 - **WGSL** (`.wgsl`) — shader stages (`@vertex`, `@fragment`, `@compute`), functions, structs, `@group/@binding` uniforms/textures, consts, aliases, user function calls (with intrinsic filtering), and uniform/binding reads.
 - **GLSL** (`.glsl`, `.vert`, `.frag`, `.comp`, `.geom`, `.tesc`, `.tese`, `.vsh`, `.fsh`, `.gsh`, `.rgen`, `.rmiss`, `.rchit`, `.rahit`, `.rint`, `.rcall`) — `main()` shader stages, functions (including OpenGL ES `highp`/`mediump`/`lowp` qualifiers and user-defined shadows of built-ins like `inverse`/`round`), forward declarations, structs, `const`/`shared` globals, `#define` macros, `#include "..."`, standalone uniforms/samplers, `uniform struct` bindings, interface blocks (including field-level `ReadsUniform` attribution on unnamed blocks), and GLSL/Vulkan built-in filtering.
 - **Python** (`.py`, `.pyi`) — classes, functions (including `async def` and decorators), methods (with `self.`/`cls.` rewriting to `Class::method`), uppercase constants, docstrings, calls (with builtin filtering), and `import` statements.
@@ -87,14 +87,13 @@ Planned languages (pluggable via `LanguageExtractor` in `src/extract/mod.rs`):
 Known limitations:
 - **Inherited methods**: `this.` / `self.` / `this->` calls (JS/TS, Python, C++) are qualified to the enclosing class (`Sub::method`) without walking inheritance hierarchies, so `callers Base::method` will not include calls made on a subclass instance via `this.method()`.
 - TypeScript `export import x = require(...)` re-export syntax does not emit an include/import edge.
-- **Rust re-exports**: a function called through a `pub use` path (`crate::dial()` for `net::tcp::dial`) stays unresolved; a plain `dial()` call is linked.
 - **Dead-code analysis scope**:
   - `cairn dead` cannot see callers located in non-UTF-8, HTML/template (e.g. `.html`/`.astro`/`.svelte`), `.gitignored`, or >16 MiB files.
   - In default orphan mode, functions called only by tests are treated as referenced and not flagged; pass `--from <entry>` to surface code unreachable from production entry points.
 
 ## Benchmarks
 
-Single native release binary: **18.6 MB** *(17.7 MiB)* (8 bundled tree-sitter grammars: Rust, WGSL, GLSL, Python, C++, JavaScript, TypeScript/TSX, Zig — 12 MCP tools, no runtime, no background daemon).
+Single native release binary: **18.9 MB** *(18.1 MiB)* (8 bundled tree-sitter grammars: Rust, WGSL, GLSL, Python, C++, JavaScript, TypeScript/TSX, Zig — 12 MCP tools, no runtime, no background daemon).
 
 Measured on Linux x86-64 (**v0.8.0** release build, median of 5 runs; index sizes in decimal MB; 293-file Python/Rust row originally measured on v0.3.0):
 
@@ -136,10 +135,10 @@ Download prebuilt archives from [GitHub Releases](https://github.com/fr4gments/c
 - **Windows**: `.zip` for `x86_64`
 - **Checksums**: verify downloads against `SHA256SUMS.txt` attached to each release.
 
-Example (Linux/macOS, `v0.9.2`):
+Example (Linux/macOS, `v0.9.3`):
 
 ```bash
-TAG="v0.9.2"
+TAG="v0.9.3"
 TARGET="x86_64-unknown-linux-musl" # or x86_64-unknown-linux-gnu, aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
 curl -fsSLO "https://github.com/fr4gments/cairn/releases/download/${TAG}/cairn-${TAG}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/fr4gments/cairn/releases/download/${TAG}/SHA256SUMS.txt"

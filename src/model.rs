@@ -208,7 +208,8 @@ pub struct ExtractedFile {
     pub edges: Vec<ExtractedEdge>,
     /// `(declaration, type)`: type of a field (`Motion::cache`), type returned by a function
     /// (`Motion::init()`), target of an alias (`Vec3`), root file of a package (`%lucid`). Types
-    /// are written like `ExtractedEdge::receiver`, as seen from this file.
+    /// are written like `ExtractedEdge::receiver`, as seen from this file. In Rust, `*` holds the
+    /// modules imported as a whole, and a leading `-` marks an import that is not `pub`.
     pub types: Vec<(String, String)>,
 }
 
@@ -253,6 +254,10 @@ pub struct ExtractedEdge {
     /// - `@Motion::init()::cache`: a path from a declaration of the same file, or of another one
     ///   (`@../chunk.zig::Chunk`); `@` alone is the file itself, which is a type;
     /// - `%std::ArrayList()`: the same, from an imported package.
+    ///
+    /// Rust: the same as Zig, with paths from the module of the call (`@crate::Motion::new()`),
+    /// and what holds the object in front: `~` for `Option`, `*` for `Vec`... (see
+    /// `extract/rust_std.rs`), `[]` being the step that takes it out (`~@Motion::[]`).
     pub receiver: Option<String>,
 }
 

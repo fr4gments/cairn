@@ -5,6 +5,8 @@ pub mod python;
 mod python_scope;
 pub(crate) mod receiver;
 pub mod rust;
+mod rust_scope;
+pub(crate) mod rust_std;
 pub mod wgsl;
 pub mod zig;
 mod zig_scope;

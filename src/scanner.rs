@@ -8,6 +8,7 @@ use ignore::WalkBuilder;
 use crate::db::{Database, PendingFileUpdate};
 use crate::extract::extract_file_for_path;
 use crate::model::{ExtractedFile, Language, ScanReport};
+use crate::packages::{Package, read_cargo_manifest};
 
 /// Maximum source file size parsed by tree-sitter (2 MiB).
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -22,6 +23,7 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
     let existing = db.get_all_files()?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut updates: Vec<PendingFileUpdate> = Vec::new();
+    let mut packages: Vec<Package> = Vec::new();
     let mut files_scanned = 0usize;
 
     let walker = WalkBuilder::new(&root)
@@ -36,12 +38,11 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
             continue;
         }
 
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        let is_manifest = path.file_name().is_some_and(|name| name == "Cargo.toml");
+        let lang = path.extension().and_then(|e| e.to_str()).and_then(Language::from_extension);
+        if lang.is_none() && !is_manifest {
             continue;
-        };
-        let Some(lang) = Language::from_extension(ext) else {
-            continue;
-        };
+        }
 
         let rel = match path.strip_prefix(&root) {
             Ok(r) => r,
@@ -56,6 +57,14 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
         if is_skipped_path(&root, &rel_str) {
             continue;
         }
+
+        let Some(lang) = lang else {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                let dir = rel_str.rsplit_once('/').map_or("", |(dir, _)| dir);
+                packages.extend(read_cargo_manifest(dir, &text));
+            }
+            continue;
+        };
 
         files_scanned += 1;
         seen.insert(rel_str.clone());
@@ -123,12 +132,17 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
     let files_reindexed = updates.len();
     let files_removed = removed.len();
 
-    if files_reindexed > 0 || files_removed > 0 {
+    packages.sort();
+    packages.dedup();
+    let packages = (packages != db.packages()?).then_some(packages);
+
+    if files_reindexed > 0 || files_removed > 0 || packages.is_some() {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        db.apply_scan_batch(&updates, &removed, &root.display().to_string(), now_unix)?;
+        let root = root.display().to_string();
+        db.apply_scan(&updates, &removed, packages.as_deref(), &root, now_unix)?;
     }
 
     let (total_files, total_symbols, total_edges) = db.totals()?;

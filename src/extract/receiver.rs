@@ -75,6 +75,71 @@ impl Expr {
     }
 }
 
+/// A type inside standard containers, each written as one character (`rust_std`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ty {
+    pub wraps: String,
+    pub known: Known,
+}
+
+impl Ty {
+    pub const UNKNOWN: Self = Self {
+        wraps: String::new(),
+        known: Known::Nothing,
+    };
+
+    pub fn path(path: impl Into<String>) -> Self {
+        Self {
+            wraps: String::new(),
+            known: Known::Path(path.into()),
+        }
+    }
+
+    pub fn package(path: impl Into<String>) -> Self {
+        Self {
+            wraps: String::new(),
+            known: Known::Package(path.into()),
+        }
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        self.wraps.is_empty() && self.known == Known::Nothing
+    }
+
+    /// This type inside one more container.
+    pub fn inside(mut self, wrap: &str) -> Self {
+        self.wraps.insert_str(0, wrap);
+        self
+    }
+
+    /// `segment` reached from a type that has no container around it.
+    pub fn then(&self, segment: &str) -> Self {
+        match &self.known {
+            _ if !self.wraps.is_empty() => Self::UNKNOWN,
+            Known::Path(path) => Self::path(join(path, segment)),
+            Known::Package(path) => Self::package(join(path, segment)),
+            Known::Nothing => Self::UNKNOWN,
+        }
+    }
+
+    /// As stored in `ExtractedEdge::receiver` and `ExtractedFile::types`: the containers, then
+    /// the path, or `?` for a container of something unknown. `None` when nothing is known.
+    pub fn describe(&self) -> Option<String> {
+        let (kind, path) = match &self.known {
+            Known::Path(path) => ("@", path.as_str()),
+            Known::Package(path) => ("%", path.as_str()),
+            Known::Nothing if self.wraps.is_empty() => return None,
+            Known::Nothing => ("?", ""),
+        };
+        let is_short = self.wraps.len() + path.len() <= MAX_RECEIVER_CHARS;
+        is_short.then(|| format!("{}{kind}{path}", self.wraps))
+    }
+
+    pub fn receiver(&self) -> String {
+        self.describe().unwrap_or_else(|| "?".to_string())
+    }
+}
+
 pub fn join(container: &str, name: &str) -> String {
     if container.is_empty() {
         name.to_string()
@@ -124,13 +189,18 @@ impl<D> Decls<D> {
 
     /// Innermost declaration of `name` visible at `pos`.
     pub fn get(&self, name: &str, pos: usize) -> Option<&D> {
+        self.find(name, pos, |_| true)
+    }
+
+    /// Same as `get`, among the declarations that `accepts` keeps.
+    pub fn find(&self, name: &str, pos: usize, accepts: impl Fn(&D) -> bool) -> Option<&D> {
         let decls = self.by_name.get(name)?;
         let end = decls.partition_point(|d| d.from <= pos);
         decls[..end]
             .iter()
             .rev()
             .take(MAX_SAME_NAME_LOOKUPS)
-            .find(|d| pos < d.to)
+            .find(|d| pos < d.to && accepts(&d.def))
             .map(|d| &d.def)
     }
 

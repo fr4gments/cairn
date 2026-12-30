@@ -10,10 +10,11 @@ use crate::model::{
     HotspotSort, Language, SymbolKind, SymbolRecord,
 };
 use crate::python_modules::{PythonModules, is_inside};
-use crate::receivers::{Link, Receivers, extend_changed_names, names_in};
+use crate::packages::Package;
+use crate::receivers::{Link, Receivers, extend_changed_names, load_packages, names_in};
 
-const SCHEMA_VERSION: &str = "11";
-const SCHEMA_VERSION_NUM: u32 = 11;
+const SCHEMA_VERSION: &str = "12";
+const SCHEMA_VERSION_NUM: u32 = 12;
 
 /// Incoming edges of a symbol. The unary `+` keeps SQLite off the low-selectivity `kind` and
 /// `dst_symbol_id IS NULL` indexes: without it, each lookup reads most of the edges table
@@ -71,6 +72,13 @@ const TYPES_SQL: &str = "CREATE TABLE IF NOT EXISTS types (
          type TEXT NOT NULL,
          PRIMARY KEY (file_id, name)
      ) WITHOUT ROWID;
+     CREATE INDEX IF NOT EXISTS idx_types_name ON types(name);
+     CREATE TABLE IF NOT EXISTS packages (
+         language TEXT NOT NULL,
+         name TEXT NOT NULL,
+         path TEXT NOT NULL,
+         dir TEXT NOT NULL
+     );
      DROP INDEX IF EXISTS idx_symbols_file_id;
      CREATE INDEX IF NOT EXISTS idx_symbols_file_qualified ON symbols(file_id, qualified_name);
      CREATE INDEX IF NOT EXISTS idx_edges_receiver ON edges(receiver, dst_name)
@@ -329,7 +337,7 @@ impl Database {
                 tx.execute_batch("ALTER TABLE edges ADD COLUMN receiver TEXT;")?;
             }
             tx.execute_batch(TYPES_SQL)?;
-            for (since, language) in [(10, "python"), (11, "zig")] {
+            for (since, language) in [(10, "python"), (11, "zig"), (12, "rust")] {
                 if from < since {
                     tx.execute("UPDATE files SET mtime_ns = -1 WHERE language = ?1", [language])?;
                 }
@@ -389,6 +397,7 @@ impl Database {
                 "DROP TABLE IF EXISTS symbols_fts;
                  DROP TABLE IF EXISTS edges;
                  DROP TABLE IF EXISTS types;
+                 DROP TABLE IF EXISTS packages;
                  DROP TABLE IF EXISTS symbols;
                  DROP TABLE IF EXISTS files;
                  DROP TABLE IF EXISTS meta;",
@@ -518,10 +527,36 @@ impl Database {
         repo_root_str: &str,
         now_unix: u64,
     ) -> Result<()> {
+        self.apply_scan(updates, removed, None, repo_root_str, now_unix)
+    }
+
+    /// Packages of the repository, as given to the last `apply_scan`.
+    pub fn packages(&self) -> Result<Vec<Package>> {
+        load_packages(&self.conn)
+    }
+
+    /// Same as `apply_scan_batch`, with the packages of the repository when they changed.
+    pub fn apply_scan(
+        &mut self,
+        updates: &[PendingFileUpdate],
+        removed: &[String],
+        packages: Option<&[Package]>,
+        repo_root_str: &str,
+        now_unix: u64,
+    ) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_schema_not_newer(&tx)?;
+        if let Some(packages) = packages {
+            tx.execute("DELETE FROM packages", [])?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO packages(language, name, path, dir) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for p in packages {
+                stmt.execute(params![p.language, p.name, p.path, p.dir])?;
+            }
+        }
 
         let existing_file_count: i64 =
             tx.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
@@ -536,6 +571,9 @@ impl Database {
         let mut had_module_changes = removed
             .iter()
             .any(|p| [".py", ".pyi", ".zig"].iter().any(|ext| p.ends_with(ext)));
+        // Files that are modules by their place: any path may lead elsewhere.
+        let mut had_layout_changes =
+            packages.is_some() || removed.iter().any(|p| p.ends_with(".rs"));
 
         // Declarations that changed, and calls that lose the symbol they are linked to.
         let mut changed_names: HashSet<String> = HashSet::new();
@@ -578,6 +616,7 @@ impl Database {
                 if !exists {
                     had_path_changes = true;
                     had_module_changes |= matches!(u.lang, Language::Python | Language::Zig);
+                    had_layout_changes |= u.lang == Language::Rust;
                 } else {
                     let rows = sym_stmt.query_map(params![u.path], |r| {
                         Ok((
@@ -649,6 +688,7 @@ impl Database {
                     unlinked_edges.push(id?);
                 }
             }
+            had_layout_changes |= changed_names.contains("*");
             extend_changed_names(&tx, &mut changed_names, had_module_changes)?;
             lookup_names.extend(dirty_symbol_names.iter().cloned());
         }
@@ -680,6 +720,7 @@ impl Database {
                 &unlinked_edges,
                 had_path_changes,
                 had_module_changes,
+                had_layout_changes,
             )?;
         } else {
             resolve_edges_in_tx(&tx)?;
@@ -1772,7 +1813,8 @@ fn changed_declarations(
     Ok(count
         .iter()
         .filter(|(_, n)| **n != 0)
-        .filter_map(|((name, _), _)| names_in(name).last().map(str::to_string))
+        // `*` for the `use module::*` of the file.
+        .map(|((name, _), _)| names_in(name).last().unwrap_or("*").to_string())
         .collect())
 }
 
@@ -1786,6 +1828,7 @@ fn resolve_edges_incremental_in_tx(
     unlinked_edges: &[i64],
     had_path_changes: bool,
     had_module_changes: bool,
+    had_layout_changes: bool,
 ) -> Result<()> {
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _cairn_updated_files (file_id INTEGER PRIMARY KEY);
@@ -1828,7 +1871,8 @@ fn resolve_edges_incremental_in_tx(
             "SELECT id, receiver, dst_name FROM edges
              WHERE receiver IS NOT NULL AND receiver != '?' AND ?1 ORDER BY receiver, dst_name",
         )?;
-        let mut rows = stmt.query(params![had_module_changes || !changed_names.is_empty()])?;
+        let may_change = had_layout_changes || had_module_changes || !changed_names.is_empty();
+        let mut rows = stmt.query(params![may_change])?;
         let mut last: Option<(String, String, bool)> = None;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
@@ -1837,7 +1881,8 @@ fn resolve_edges_incremental_in_tx(
             let is_dirty = match &last {
                 Some((r, d, is_dirty)) if r == receiver && d == dst_name => *is_dirty,
                 _ => {
-                    let is_dirty = had_module_changes && !receiver.starts_with('@')
+                    let is_dirty = had_layout_changes
+                        || had_module_changes && !receiver.starts_with('@')
                         || names_in(receiver)
                             .chain(names_in(dst_name))
                             .any(|n| changed_names.contains(n));
@@ -1969,7 +2014,8 @@ fn resolve_edges_incremental_in_tx(
         let mut by_name: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
         if !lookup_names.is_empty() || has_receivers {
             let mut stmt = tx.prepare(
-                "SELECT s.id, s.file_id, f.path, f.language, s.name, s.qualified_name, s.is_declaration
+                "SELECT s.id, s.file_id, f.path, f.language, s.name, s.qualified_name, s.is_declaration,
+                        s.kind = 'mod' AND f.language = 'rust'
                  FROM symbols s
                  JOIN files f ON f.id = s.file_id
                  WHERE s.name IN (SELECT name FROM _cairn_lookup_names)
@@ -1985,10 +2031,11 @@ fn resolve_edges_incremental_in_tx(
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, i64>(6)? != 0,
+                    row.get::<_, bool>(7)?,
                 ))
             })?;
             for row in rows {
-                let (id, file_id, file_path, language, name, qualified_name, is_declaration) =
+                let (id, file_id, file_path, language, name, qualified_name, is_declaration, is_module) =
                     row?;
                 by_qualified
                     .entry(qualified_name.clone())
@@ -2000,6 +2047,7 @@ fn resolve_edges_incremental_in_tx(
                         language: language.clone(),
                         qualified_name: qualified_name.clone(),
                         is_declaration,
+                        is_module,
                     });
                 by_name.entry(name).or_default().push(SymLookupEntry {
                     id,
@@ -2008,6 +2056,7 @@ fn resolve_edges_incremental_in_tx(
                     language,
                     qualified_name,
                     is_declaration,
+                    is_module,
                 });
             }
         }
@@ -2050,7 +2099,8 @@ fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
     let mut by_name: HashMap<String, Vec<SymLookupEntry>> = HashMap::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT s.id, s.file_id, f.path, f.language, s.name, s.qualified_name, s.is_declaration
+            "SELECT s.id, s.file_id, f.path, f.language, s.name, s.qualified_name, s.is_declaration,
+                        s.kind = 'mod' AND f.language = 'rust'
              FROM symbols s
              JOIN files f ON f.id = s.file_id
              ORDER BY s.id ASC",
@@ -2064,10 +2114,12 @@ fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, i64>(6)? != 0,
+                row.get::<_, bool>(7)?,
             ))
         })?;
         for row in rows {
-            let (id, file_id, file_path, language, name, qualified_name, is_declaration) = row?;
+            let (id, file_id, file_path, language, name, qualified_name, is_declaration, is_module) =
+                row?;
             by_qualified
                 .entry(qualified_name.clone())
                 .or_default()
@@ -2078,6 +2130,7 @@ fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
                     language: language.clone(),
                     qualified_name: qualified_name.clone(),
                     is_declaration,
+                    is_module,
                 });
             by_name.entry(name).or_default().push(SymLookupEntry {
                 id,
@@ -2086,6 +2139,7 @@ fn resolve_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
                 language,
                 qualified_name,
                 is_declaration,
+                is_module,
             });
         }
     }
@@ -2470,6 +2524,11 @@ fn prefer_definitions<'a, T: HasSymInfo>(cands: &[&'a T]) -> Vec<&'a T> {
     }
 }
 
+/// A Rust module may have the name of a function or of a method, but is never called.
+fn is_callable<T: HasSymInfo>(src_lang: &str, target: &T) -> bool {
+    languages_compatible(src_lang, target.language()) && !target.is_module()
+}
+
 fn resolve_callable<T>(
     src_file_id: i64,
     src_path: &str,
@@ -2484,7 +2543,7 @@ where
     // 1. Exact match in by_qualified (or namespace-suffix fallback), within compatible language(s).
     let mut qual_cands: Vec<&T> = Vec::new();
     if let Some(cands) = by_qualified.get(dst_name) {
-        qual_cands.extend(cands.iter().filter(|c| languages_compatible(src_lang, c.language())));
+        qual_cands.extend(cands.iter().filter(|c| is_callable(src_lang, *c)));
     }
     if qual_cands.is_empty()
         && let Some((_, tail)) = dst_name.rsplit_once("::")
@@ -2492,7 +2551,7 @@ where
     {
         let suffix = format!("::{dst_name}");
         qual_cands.extend(cands.iter().filter(|c| {
-            languages_compatible(src_lang, c.language()) && c.qualified_name().ends_with(&suffix)
+            is_callable(src_lang, *c) && c.qualified_name().ends_with(&suffix)
         }));
     }
     // 1b. Rust module-qualified calls (`query::cmd_diff_impact`, `extract::extract_file`,
@@ -2520,6 +2579,7 @@ where
                 .iter()
                 .filter(|c| {
                     c.language() == "rust"
+                        && !c.is_module()
                         && !c.qualified_name().contains("::")
                         && rust_file_matches_module(
                             c.file_path(),
@@ -2596,7 +2656,7 @@ where
 
     let same_lang: Vec<&T> = cands
         .iter()
-        .filter(|c| languages_compatible(src_lang, c.language()))
+        .filter(|c| is_callable(src_lang, *c))
         .collect();
     if same_lang.is_empty() {
         return (None, None, Confidence::Unresolved);
@@ -2652,6 +2712,7 @@ trait HasSymInfo {
     fn language(&self) -> &str;
     fn qualified_name(&self) -> &str;
     fn is_declaration(&self) -> bool;
+    fn is_module(&self) -> bool;
 }
 
 impl<T: HasSymInfo> HasSymInfo for &T {
@@ -2673,6 +2734,9 @@ impl<T: HasSymInfo> HasSymInfo for &T {
     fn is_declaration(&self) -> bool {
         (*self).is_declaration()
     }
+    fn is_module(&self) -> bool {
+        (*self).is_module()
+    }
 }
 
 struct SymLookupEntry {
@@ -2682,9 +2746,13 @@ struct SymLookupEntry {
     language: String,
     qualified_name: String,
     is_declaration: bool,
+    is_module: bool,
 }
 
 impl HasSymInfo for SymLookupEntry {
+    fn is_module(&self) -> bool {
+        self.is_module
+    }
     fn id(&self) -> i64 {
         self.id
     }
@@ -4569,7 +4637,7 @@ mod tests {
                 edges: vec![],
                 ..Default::default()
             };
-            db.replace_file_data("src/lib.rs", Language::Rust, 123456, 42, 3, &f)
+            db.replace_file_data("src/a.wgsl", Language::Wgsl, 123456, 42, 3, &f)
                 .unwrap();
             db.set_meta("schema_version", "8").unwrap();
         }
@@ -4586,9 +4654,9 @@ mod tests {
         assert_eq!(version, SCHEMA_VERSION);
 
         let files = db.get_all_files().unwrap();
-        let rs = files.get("src/lib.rs").expect("existing file preserved");
-        assert_eq!(rs.mtime_ns, 123456);
-        assert_eq!(rs.size_bytes, 42);
+        let kept = files.get("src/a.wgsl").expect("existing file preserved");
+        assert_eq!(kept.mtime_ns, 123456);
+        assert_eq!(kept.size_bytes, 42);
         let syms = db.find_symbols_by_name("keep_me", None).unwrap();
         assert_eq!(syms.len(), 1);
 
@@ -4704,9 +4772,9 @@ mod tests {
         std::fs::create_dir_all(repo.join("pkg")).unwrap();
         std::fs::write(repo.join("pkg/motion.py"), PY_MOTION).unwrap();
         std::fs::write(repo.join("use.py"), PY_USE).unwrap();
-        std::fs::write(repo.join("lib.rs"), "pub fn keep() {}\n").unwrap();
+        std::fs::write(repo.join("a.wgsl"), "fn keep() {}\n").unwrap();
         let db_path = dir.join("v9.db");
-        let rust_mtime = {
+        let shader_mtime = {
             let mut db = Database::open(&db_path).unwrap();
             crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
             // What v9 stored: no receiver, and a link made from the name alone.
@@ -4721,18 +4789,64 @@ mod tests {
                      UPDATE meta SET value = '9' WHERE key = 'schema_version';",
                 )
                 .unwrap();
-            db.get_all_files().unwrap()["lib.rs"].mtime_ns
+            db.get_all_files().unwrap()["a.wgsl"].mtime_ns
         };
 
         let mut db = Database::open(&db_path).unwrap();
         assert!(schema_is_current(&db.conn).unwrap());
         let files = db.get_all_files().unwrap();
         assert_eq!(files["use.py"].mtime_ns, -1);
-        assert_eq!(files["lib.rs"].mtime_ns, rust_mtime);
+        assert_eq!(files["a.wgsl"].mtime_ns, shader_mtime);
 
         crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
         let links = call_links(&db);
         assert_eq!((links[0].1, links[0].3.as_str()), (5, "external"), "{links:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrating_v11_to_v12_relinks_rust_calls_on_next_scan() {
+        let dir = std::env::temp_dir().join(format!("cairn-mig-v11-v12-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"game\"\n").unwrap();
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "pub struct Motion;\nimpl Motion { pub fn at(&self) {} }\n\
+             fn go(m: &game::Motion, s: &str) {\n    m.at();\n    s.at();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("a.zig"), "fn keep() void {}\n").unwrap();
+        let db_path = dir.join("v11.db");
+        let zig_mtime = {
+            let mut db = Database::open(&db_path).unwrap();
+            crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
+            // What v11 stored: no package, no type, and links made from the name alone.
+            db.conn
+                .execute_batch(
+                    "DROP TABLE packages;
+                     DROP INDEX idx_types_name;
+                     DELETE FROM types;
+                     UPDATE edges SET confidence = 'exact', receiver = NULL,
+                         dst_symbol_id = (SELECT id FROM symbols WHERE qualified_name = 'Motion::at')
+                     WHERE dst_name = 'at';
+                     UPDATE meta SET value = '11' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+            db.get_all_files().unwrap()["a.zig"].mtime_ns
+        };
+
+        let mut db = Database::open(&db_path).unwrap();
+        assert!(schema_is_current(&db.conn).unwrap());
+        let files = db.get_all_files().unwrap();
+        assert_eq!(files["src/lib.rs"].mtime_ns, -1);
+        assert_eq!(files["a.zig"].mtime_ns, zig_mtime);
+
+        crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
+        let links: Vec<_> = call_links(&db).into_iter().map(|l| (l.1, l.3)).collect();
+        assert_eq!(links, [(4, "exact".to_string()), (5, "external".to_string())]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

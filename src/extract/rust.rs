@@ -4,7 +4,8 @@ use std::rc::Rc;
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
-use crate::extract::{LanguageExtractor, parse_with_timeout, truncate_name};
+use crate::extract::rust_scope::RustScopes;
+use crate::extract::{EdgeKey, LanguageExtractor, parse_with_timeout, truncate_name};
 use crate::model::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, Language, SymbolKind};
 
 pub struct RustExtractor;
@@ -26,11 +27,13 @@ impl LanguageExtractor for RustExtractor {
             source,
             file: ExtractedFile::default(),
             seen_edges: HashSet::new(),
+            scopes: RustScopes::collect(tree.root_node(), source),
             std_names: HashSet::new(),
             inline_mods: HashSet::new(),
             relative_calls: Vec::new(),
         };
 
+        ctx.file.types = std::mem::take(&mut ctx.scopes.types);
         ctx.walk_iterative(tree.root_node());
         ctx.qualify_relative_calls();
         Ok(ctx.file)
@@ -50,10 +53,11 @@ struct WalkFrame<'tree> {
     doc: String,
 }
 
-struct WalkCtx<'a> {
+struct WalkCtx<'a, 't> {
     source: &'a str,
     file: ExtractedFile,
-    seen_edges: HashSet<(Option<usize>, EdgeKind, String, u32)>,
+    seen_edges: HashSet<EdgeKey>,
+    scopes: RustScopes<'t, 'a>,
     /// Lowercase names bound by `use std::...` (`fs` for `use std::fs;`).
     std_names: HashSet<String>,
     /// Names of the inline `mod name { ... }` blocks of this file.
@@ -71,10 +75,10 @@ struct ScopedCall {
     relative_to: Option<String>,
 }
 
-impl<'a> WalkCtx<'a> {
+impl<'tree> WalkCtx<'_, 'tree> {
     /// Iterative AST traversal backed by an explicit heap stack with a strict depth cap
     /// and O(1) slice-based doc collection (avoiding O(depth) `prev_sibling()` calls).
-    fn walk_iterative<'tree>(&mut self, root: Node<'tree>) {
+    fn walk_iterative(&mut self, root: Node<'tree>) {
         let mut stack = vec![WalkFrame {
             node: root,
             parent_symbol_index: None,
@@ -332,7 +336,9 @@ impl<'a> WalkCtx<'a> {
                                 if let Some(name) = self.node_text(func_node)
                                     && !is_noisy_call(&name)
                                 {
-                                    self.push_edge(src, name, EdgeKind::Calls, line);
+                                    let (name, receiver) =
+                                        self.scopes.function_receiver(&name, func_node.start_byte());
+                                    self.push_edge(src, name, EdgeKind::Calls, line, receiver);
                                 }
                             }
                             "scoped_identifier" => {
@@ -342,7 +348,8 @@ impl<'a> WalkCtx<'a> {
                                         current_impl_type.as_deref(),
                                         inline_depth,
                                     );
-                                    self.push_scoped_call(src, call, line);
+                                    let receiver = self.scopes.path_receiver(func_node);
+                                    self.push_scoped_call(src, call, line, receiver);
                                 }
                             }
                             "field_expression" => {
@@ -350,7 +357,10 @@ impl<'a> WalkCtx<'a> {
                                     && let Some(name) = self.node_text(field)
                                     && !is_noisy_call(&name)
                                 {
-                                    self.push_edge(src, name, EdgeKind::Calls, line);
+                                    let receiver = func_node
+                                        .child_by_field_name("value")
+                                        .map(|value| self.scopes.method_receiver(value));
+                                    self.push_edge(src, name, EdgeKind::Calls, line, receiver);
                                 }
                             }
                             _ => {}
@@ -373,7 +383,7 @@ impl<'a> WalkCtx<'a> {
                                 "include_str" | "include_bytes" | "include"
                             ) {
                                 if let Some(path) = self.find_first_direct_string_literal(tt) {
-                                    self.push_edge(src, path, EdgeKind::IncludesFile, line);
+                                    self.push_edge(src, path, EdgeKind::IncludesFile, line, None);
                                 }
                             } else if macro_name == "concat" {
                                 self.extract_nested_includes(tt, src);
@@ -400,7 +410,7 @@ impl<'a> WalkCtx<'a> {
                         if !cleaned.is_empty() {
                             let line = node.start_position().row as u32 + 1;
                             let src = enclosing_callable_index.or(parent_symbol_index);
-                            self.push_edge(src, cleaned, EdgeKind::Imports, line);
+                            self.push_edge(src, cleaned, EdgeKind::Imports, line, None);
                         }
                     }
                     continue;
@@ -504,26 +514,33 @@ impl<'a> WalkCtx<'a> {
         dst_name: String,
         kind: EdgeKind,
         line: u32,
+        receiver: Option<String>,
     ) {
-        let key = (src_symbol_index, kind, dst_name.clone(), line);
+        let key = (src_symbol_index, kind, dst_name.clone(), line, receiver.clone());
         if self.seen_edges.insert(key) {
             self.file.edges.push(ExtractedEdge {
                 src_symbol_index,
                 dst_name,
                 kind,
                 line,
-                receiver: None,
+                receiver,
             });
         }
     }
 
-    fn push_scoped_call(&mut self, src: Option<usize>, call: ScopedCall, line: u32) {
+    fn push_scoped_call(
+        &mut self,
+        src: Option<usize>,
+        call: ScopedCall,
+        line: u32,
+        receiver: Option<String>,
+    ) {
         let tail = call.dst.rsplit("::").next().unwrap_or(&call.dst);
         if call.dst.is_empty() || is_noisy_call(&call.dst) || is_noisy_call(tail) {
             return;
         }
         let idx = self.file.edges.len();
-        self.push_edge(src, call.dst, EdgeKind::Calls, line);
+        self.push_edge(src, call.dst, EdgeKind::Calls, line, receiver);
         if self.file.edges.len() > idx
             && let Some(first) = call.relative_to
         {
@@ -569,7 +586,7 @@ impl<'a> WalkCtx<'a> {
                     && let Some(path) = self.find_first_direct_string_literal(children[i + 2])
                 {
                     let line = children[i].start_position().row as u32 + 1;
-                    self.push_edge(src, path, EdgeKind::IncludesFile, line);
+                    self.push_edge(src, path, EdgeKind::IncludesFile, line, None);
                 }
                 i += 3;
                 continue;
@@ -707,7 +724,8 @@ impl<'a> WalkCtx<'a> {
                         }
                         let line = ch.start_position().row as u32 + 1;
                         let name = self.node_text(ch).unwrap_or_default();
-                        let call = if i >= 2
+                        let pos = ch.start_byte();
+                        let (call, receiver) = if i >= 2
                             && children[i - 1].kind() == "::"
                             && children[i - 2].kind() == "identifier"
                         {
@@ -726,11 +744,24 @@ impl<'a> WalkCtx<'a> {
                                 .source
                                 .get(children[start].start_byte()..ch.end_byte())
                                 .unwrap_or_default();
-                            rewrite_scoped_call(raw, current_impl_type, inline_depth)
+                            (
+                                rewrite_scoped_call(raw, current_impl_type, inline_depth),
+                                self.scopes.text_path_receiver(raw, pos),
+                            )
                         } else {
-                            ScopedCall { dst: name, relative_to: None }
+                            let (dst, receiver) = if i >= 1 && children[i - 1].kind() == "." {
+                                (name, Some(self.scopes.token_receiver(&children[..i - 1])))
+                            } else if i >= 1 && children[i - 1].kind() == "::" {
+                                // `Vec::<Motion>::new()`
+                                (name, Some("?".to_string()))
+                            } else if is_noisy_call(&name) {
+                                (name, None)
+                            } else {
+                                self.scopes.function_receiver(&name, pos)
+                            };
+                            (ScopedCall { dst, relative_to: None }, receiver)
                         };
-                        self.push_scoped_call(src, call, line);
+                        self.push_scoped_call(src, call, line, receiver);
                         stack.push(children[arg_idx]);
                         i = arg_idx + 1;
                         continue;
@@ -818,7 +849,7 @@ fn extract_doc_from_slice(children: &[Node], idx: usize, source: &str) -> String
     truncate_chars(&joined, 200)
 }
 
-fn base_type_name(raw: &str) -> String {
+pub(super) fn base_type_name(raw: &str) -> String {
     let mut s = raw.trim();
     loop {
         if let Some(rest) = s.strip_prefix('&') {
