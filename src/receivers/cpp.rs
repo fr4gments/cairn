@@ -718,7 +718,7 @@ impl Receivers<'_> {
     fn cpp_walk(&self, file: i64, expr: &TypeExpr, params: Params) -> Result<Type> {
         let mut steps = &expr.steps[..];
         let mut ty = match &expr.root {
-            Root::Unknown => Type::UNKNOWN,
+            Root::Unknown | Root::Import(_) => Type::UNKNOWN,
             Root::Outside => {
                 let path: Vec<&str> = steps.iter().map(|s| s.name.as_str()).collect();
                 steps = &[];
@@ -1057,6 +1057,7 @@ impl Receivers<'_> {
                     name: name.to_string(),
                     args: Vec::new(),
                     is_call: true,
+                    takes_values: false,
                 };
                 let found = self.cpp_member(class, files, args, &step, &[])?;
                 Ok(found.unwrap_or(Type::UNKNOWN))

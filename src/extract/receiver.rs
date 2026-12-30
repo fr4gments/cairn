@@ -204,6 +204,18 @@ impl<D> Decls<D> {
             .map(|d| &d.def)
     }
 
+    /// Same as `get`, to change the declaration.
+    pub fn get_mut(&mut self, name: &str, pos: usize) -> Option<&mut D> {
+        let decls = self.by_name.get_mut(name)?;
+        let end = decls.partition_point(|d| d.from <= pos);
+        decls[..end]
+            .iter_mut()
+            .rev()
+            .take(MAX_SAME_NAME_LOOKUPS)
+            .find(|d| pos < d.to)
+            .map(|d| &mut d.def)
+    }
+
     /// Declaration of `name` whose visibility starts at `from`: a member of the container that
     /// starts there.
     pub fn member(&self, name: &str, from: usize) -> Option<&D> {

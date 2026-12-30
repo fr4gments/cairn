@@ -216,6 +216,11 @@ pub struct ExtractedFile {
     /// whose template is specialized, `make::!` for a function that other files cannot call, and
     /// `!` for a file that could not be read entirely. A type that starts with `=` is another name
     /// of the same thing (`using a::make;`).
+    ///
+    /// JavaScript and TypeScript have more: imports (`Motion` is `"./motion.js"::Motion`), exports
+    /// under another name (`^default`, `^=` for `module.exports`, `^*` for whole modules), what an
+    /// object without a name holds (`{3}::cache`), and `*` for a file that is not a module, whose
+    /// names are seen by every file (see `extract/js_scope.rs`).
     pub types: Vec<(String, String)>,
 }
 
@@ -270,6 +275,12 @@ pub struct ExtractedEdge {
     ///   (see `receivers/type_expr.rs`), `&` in front standing for a pointer;
     /// - `@a::Pool/`: no object, the call is made there (`at()`);
     /// - `@a::Motion::`: the class or namespace is written in the call (`Motion::at()`).
+    ///
+    /// JavaScript (see `extract/js_scope.rs`):
+    /// - `@Motion::cache`, `"./motion.js"::Motion`: a path from a declaration of the file, or from
+    ///   another module; `%Array<@Motion>`: something of the language;
+    /// - `=@make`: no object, this is what is called (`make()`, `new Motion()`, `<Motion />`);
+    /// - `@Motion::^::`: the call is made on `super`.
     pub receiver: Option<String>,
 }
 

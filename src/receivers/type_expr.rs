@@ -4,12 +4,14 @@
 //!   `a::Pool`, then from `a`...;
 //! - `%std::primitive`: something from outside;
 //! - `$T0`: first parameter of the generic type that declares it, `$F0`: of the generic function;
+//! - `"./motion.js"`: another module (JavaScript);
 //! - `?`: unknown;
 //! - `&` in front: a pointer to it.
 //!
 //! Steps follow, separated by `::`: a member, `get()` for what a call returns, `[]` for an
 //! element, `*` and `~` for what a pointer leads to, `#0` for a part. A name may have arguments:
-//! `@std::vector<@Motion>`.
+//! `@std::vector<@Motion>`. `get(?)` is a call that may give back what it receives. What JavaScript
+//! adds is in `js_scope`.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeExpr {
@@ -26,6 +28,7 @@ pub enum Root {
     Outside,
     /// `T0`, `F0`.
     Param(String),
+    Import(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +36,19 @@ pub struct Step {
     pub name: String,
     pub args: Vec<TypeExpr>,
     pub is_call: bool,
+    /// The call receives something that may come from the repository.
+    pub takes_values: bool,
+}
+
+impl Step {
+    pub fn member(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            args: Vec::new(),
+            is_call: false,
+            takes_values: false,
+        }
+    }
 }
 
 /// Nested arguments understood in a type.
@@ -64,6 +80,13 @@ fn parse(rest: &mut &str, nesting: u32) -> Option<TypeExpr> {
     let root = match kind {
         '?' => Root::Unknown,
         '%' => Root::Outside,
+        '"' => {
+            let end = rest.find('"')?;
+            let module = rest[..end].to_string();
+            *rest = &rest[end + 1..];
+            *rest = rest.strip_prefix("::").unwrap_or(rest);
+            Root::Import(module)
+        }
         '$' => {
             let end = end_of(rest, |c| !c.is_ascii_alphanumeric());
             let param = rest[..end].to_string();
@@ -72,7 +95,7 @@ fn parse(rest: &mut &str, nesting: u32) -> Option<TypeExpr> {
         }
         '@' => {
             let end = end_of(rest, |c| {
-                !c.is_alphanumeric() && !matches!(c, '_' | ':' | '$')
+                !c.is_alphanumeric() && !matches!(c, '_' | ':' | '$' | '.')
             });
             match rest[end..].strip_prefix('/') {
                 Some(path) => {
@@ -99,9 +122,10 @@ fn parse(rest: &mut &str, nesting: u32) -> Option<TypeExpr> {
             }
             *rest = &rest[1..];
         }
-        let is_call = rest.starts_with("()");
+        let takes_values = rest.starts_with("(?)");
+        let is_call = takes_values || rest.starts_with("()");
         if is_call {
-            *rest = &rest[2..];
+            *rest = &rest[if takes_values { 3 } else { 2 }..];
         }
         if name.is_empty() {
             return None;
@@ -110,6 +134,7 @@ fn parse(rest: &mut &str, nesting: u32) -> Option<TypeExpr> {
             name,
             args,
             is_call,
+            takes_values,
         });
         match rest.strip_prefix("::") {
             Some(next) => *rest = next,
@@ -160,8 +185,14 @@ mod tests {
         assert_eq!(param.steps.len(), 2);
         assert_eq!(param.steps[0].args[0].root, Root::Param("F1".into()));
 
+        let import = TypeExpr::parse("%Array<\"../a b.js\"::Motion::at(?)>::[]");
+        let import = &import.steps[0].args[0];
+        assert_eq!(import.root, Root::Import("../a b.js".into()));
+        assert_eq!(import.steps.len(), 2);
+        assert!(import.steps[1].is_call && import.steps[1].takes_values);
+
         for broken in [
-            "", "Motion", "@a<", "@a<@b", "@a<@b>>", "@::a", "@a::::b", "@a(b",
+            "\"a", "", "Motion", "@a<", "@a<@b", "@a<@b>>", "@::a", "@a::::b", "@a(b",
         ] {
             assert_eq!(TypeExpr::parse(broken).root, Root::Unknown, "{broken}");
         }

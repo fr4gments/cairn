@@ -8,7 +8,7 @@ use ignore::WalkBuilder;
 use crate::db::{Database, PendingFileUpdate};
 use crate::extract::extract_file_for_path;
 use crate::model::{ExtractedFile, Language, ScanReport};
-use crate::packages::{Package, read_cargo_manifest};
+use crate::packages::{Package, is_manifest, read_manifest};
 
 /// Maximum source file size parsed by tree-sitter (2 MiB).
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -38,9 +38,9 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
             continue;
         }
 
-        let is_manifest = path.file_name().is_some_and(|name| name == "Cargo.toml");
+        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
         let lang = path.extension().and_then(|e| e.to_str()).and_then(Language::from_extension);
-        if lang.is_none() && !is_manifest {
+        if lang.is_none() && !is_manifest(file_name) {
             continue;
         }
 
@@ -61,7 +61,7 @@ pub fn scan_repo(repo_root: &Path, db: &mut Database, force: bool) -> Result<Sca
         let Some(lang) = lang else {
             if let Ok(text) = std::fs::read_to_string(path) {
                 let dir = rel_str.rsplit_once('/').map_or("", |(dir, _)| dir);
-                packages.extend(read_cargo_manifest(dir, &text));
+                packages.extend(read_manifest(dir, file_name, &text));
             }
             continue;
         };

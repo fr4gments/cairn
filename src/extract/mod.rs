@@ -2,6 +2,8 @@ pub mod cpp;
 pub(crate) mod cpp_scope;
 pub mod glsl;
 pub mod js;
+mod js_doc;
+mod js_scope;
 pub mod python;
 mod python_scope;
 pub(crate) mod receiver;

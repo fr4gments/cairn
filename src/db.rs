@@ -15,8 +15,8 @@ use crate::receivers::{
     Link, Receivers, declaration_marks, extend_changed_names, load_packages, names_in,
 };
 
-const SCHEMA_VERSION: &str = "13";
-const SCHEMA_VERSION_NUM: u32 = 13;
+const SCHEMA_VERSION: &str = "14";
+const SCHEMA_VERSION_NUM: u32 = 14;
 
 /// Incoming edges of a symbol. The unary `+` keeps SQLite off the low-selectivity `kind` and
 /// `dst_symbol_id IS NULL` indexes: without it, each lookup reads most of the edges table
@@ -339,7 +339,14 @@ impl Database {
                 tx.execute_batch("ALTER TABLE edges ADD COLUMN receiver TEXT;")?;
             }
             tx.execute_batch(TYPES_SQL)?;
-            for (since, language) in [(10, "python"), (11, "zig"), (12, "rust"), (13, "cpp")] {
+            for (since, language) in [
+                (10, "python"),
+                (11, "zig"),
+                (12, "rust"),
+                (13, "cpp"),
+                (14, "javascript"),
+                (14, "typescript"),
+            ] {
                 if from < since {
                     tx.execute("UPDATE files SET mtime_ns = -1 WHERE language = ?1", [language])?;
                 }
@@ -575,7 +582,7 @@ impl Database {
             .any(|p| [".py", ".pyi", ".zig"].iter().any(|ext| p.ends_with(ext)));
         // Files that are modules by their place: any path may lead elsewhere.
         let mut had_layout_changes =
-            packages.is_some() || removed.iter().any(|p| p.ends_with(".rs"));
+            packages.is_some() || removed.iter().any(|p| is_module_by_place(p));
 
         // Declarations that changed, and calls that lose the symbol they are linked to.
         let mut changed_names: HashSet<String> = HashSet::new();
@@ -618,7 +625,7 @@ impl Database {
                 if !exists {
                     had_path_changes = true;
                     had_module_changes |= matches!(u.lang, Language::Python | Language::Zig);
-                    had_layout_changes |= u.lang == Language::Rust;
+                    had_layout_changes |= is_module_by_place(&u.path);
                 } else {
                     let rows = sym_stmt.query_map(params![u.path], |r| {
                         Ok((
@@ -1566,15 +1573,9 @@ fn resolve_single_edge(
                 else {
                     return Ok(Some((None, None, Confidence::Unresolved)));
                 };
-                if !normalized.is_empty()
-                    && let Some(&fid) = file_by_path.get(&normalized)
-                {
-                    (None, Some(fid), Confidence::Exact)
-                } else {
-                    match resolve_js_ts_include(&normalized, src_lang, file_by_path) {
-                        Some(fid) => (None, Some(fid), Confidence::Exact),
-                        None => (None, None, Confidence::Unresolved),
-                    }
+                match resolve_js_module(&normalized, src_lang, file_by_path) {
+                    Some(fid) => (None, Some(fid), Confidence::Exact),
+                    None => (None, None, Confidence::Unresolved),
                 }
             } else {
                 let normalized = resolve_relative_path(src_path, &edge.dst_name);
@@ -1886,7 +1887,8 @@ fn resolve_edges_incremental_in_tx(
             ins.execute(params![id])?;
         }
         let mut stmt = tx.prepare(
-            "SELECT e.id, e.receiver, e.dst_name, f.language = 'cpp'
+            "SELECT e.id, e.receiver, e.dst_name,
+                    f.language IN ('cpp', 'javascript', 'typescript')
              FROM edges e JOIN files f ON f.id = e.src_file_id
              WHERE e.receiver IS NOT NULL AND e.receiver != '?' AND ?1
              ORDER BY e.receiver, e.dst_name",
@@ -1899,21 +1901,22 @@ fn resolve_edges_incremental_in_tx(
             let id: i64 = row.get(0)?;
             let receiver = row.get_ref(1)?.as_str()?;
             let dst_name = row.get_ref(2)?.as_str()?;
-            let is_cpp: bool = row.get(3)?;
+            // Languages whose classes are followed.
+            let has_classes: bool = row.get(3)?;
             let is_dirty = match &last {
-                Some((r, d, cpp, is_dirty))
-                    if r == receiver && d == dst_name && *cpp == is_cpp =>
+                Some((r, d, had_classes, is_dirty))
+                    if r == receiver && d == dst_name && *had_classes == has_classes =>
                 {
                     *is_dirty
                 }
                 _ => {
                     let is_dirty = had_layout_changes
-                        || is_cpp && had_class_changes
+                        || has_classes && had_class_changes
                         || had_module_changes && !receiver.starts_with('@')
                         || names_in(receiver)
                             .chain(names_in(dst_name))
                             .any(|n| changed_names.contains(n));
-                    last = Some((receiver.to_string(), dst_name.to_string(), is_cpp, is_dirty));
+                    last = Some((receiver.to_string(), dst_name.to_string(), has_classes, is_dirty));
                     is_dirty
                 }
             };
@@ -2354,7 +2357,7 @@ pub(crate) fn resolve_relative_path(src_file_path: &str, relative: &str) -> Stri
     stack.join("/")
 }
 
-fn resolve_relative_path_checked(src_file_path: &str, relative: &str) -> Option<String> {
+pub(crate) fn resolve_relative_path_checked(src_file_path: &str, relative: &str) -> Option<String> {
     let src_dir = parent_dir(src_file_path);
     let combined = if src_dir.is_empty() {
         relative.replace('\\', "/")
@@ -2375,6 +2378,15 @@ fn resolve_relative_path_checked(src_file_path: &str, relative: &str) -> Option<
     Some(stack.join("/"))
 }
 
+/// Rust, JavaScript and TypeScript look for a module in several places.
+fn is_module_by_place(path: &str) -> bool {
+    let extension = path.rsplit('.').next().unwrap_or("");
+    matches!(
+        Language::from_extension(extension),
+        Some(Language::Rust | Language::JavaScript | Language::TypeScript)
+    )
+}
+
 pub(crate) fn languages_compatible(src_lang: &str, dst_lang: &str) -> bool {
     src_lang == dst_lang
         || matches!(
@@ -2383,11 +2395,15 @@ pub(crate) fn languages_compatible(src_lang: &str, dst_lang: &str) -> bool {
         )
 }
 
-fn resolve_js_ts_include(
+/// File that an import of `normalized`, a path from the root of the repository, reads.
+pub(crate) fn resolve_js_module(
     normalized: &str,
     src_lang: &str,
     file_by_path: &HashMap<String, i64>,
 ) -> Option<i64> {
+    if let Some(&fid) = file_by_path.get(normalized) {
+        return Some(fid);
+    }
     let base = normalized.trim_end_matches('/');
 
     if !base.is_empty() {
@@ -3948,7 +3964,7 @@ mod tests {
                 .execute(
                     "INSERT INTO files(id, path, language, mtime_ns, size_bytes, line_count)
                      VALUES (1, 'src/lib.rs', 'rust', 123, 10, 1),
-                            (2, 'src/app.ts', 'typescript', 456, 20, 2)",
+                            (2, 'a.wgsl', 'wgsl', 456, 20, 2)",
                     [],
                 )
                 .unwrap();
@@ -3972,7 +3988,7 @@ mod tests {
         assert_eq!(ver, SCHEMA_VERSION);
         let files = db.get_all_files().unwrap();
         assert_eq!(files["src/lib.rs"].mtime_ns, -1);
-        assert_eq!(files["src/app.ts"].mtime_ns, 456);
+        assert_eq!(files["a.wgsl"].mtime_ns, 456);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4917,6 +4933,52 @@ mod tests {
         crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
         let links: Vec<_> = call_links(&db).into_iter().map(|l| (l.1, l.3)).collect();
         assert_eq!(links, [(3, "exact".to_string()), (4, "external".to_string())]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrating_v13_to_v14_relinks_js_calls_on_next_scan() {
+        let dir = std::env::temp_dir().join(format!("cairn-mig-v13-v14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("a.js"),
+            "import { Motion } from './motion';\nimport np from 'numpy';\n\
+             export function go() {\n    new Motion().at();\n    np.at();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("motion.ts"), "export class Motion { at() {} }\n").unwrap();
+        std::fs::write(repo.join("a.rs"), "fn keep() {}\n").unwrap();
+        let db_path = dir.join("v13.db");
+        let rust_mtime = {
+            let mut db = Database::open(&db_path).unwrap();
+            crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
+            // What v13 stored: links made from the name alone.
+            db.conn
+                .execute_batch(
+                    "DELETE FROM types;
+                     UPDATE edges SET confidence = 'exact', receiver = NULL,
+                         dst_symbol_id = (SELECT id FROM symbols WHERE qualified_name = 'Motion::at')
+                     WHERE dst_name = 'at';
+                     UPDATE meta SET value = '13' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+            db.get_all_files().unwrap()["a.rs"].mtime_ns
+        };
+
+        let mut db = Database::open(&db_path).unwrap();
+        assert!(schema_is_current(&db.conn).unwrap());
+        let files = db.get_all_files().unwrap();
+        assert_eq!(files["a.js"].mtime_ns, -1);
+        assert_eq!(files["motion.ts"].mtime_ns, -1);
+        assert_eq!(files["a.rs"].mtime_ns, rust_mtime);
+
+        crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
+        let mut links: Vec<_> = call_links(&db).into_iter().map(|l| (l.1, l.3)).collect();
+        links.dedup();
+        assert_eq!(links, [(4, "exact".to_string()), (5, "external".to_string())]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4,7 +4,8 @@ use std::rc::Rc;
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
-use crate::extract::{LanguageExtractor, parse_with_timeout, truncate_name};
+use crate::extract::js_scope::JsScopes;
+use crate::extract::{EdgeKey, LanguageExtractor, parse_with_timeout, truncate_name};
 use crate::model::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, Language, SymbolKind};
 
 pub struct JavaScriptExtractor;
@@ -71,8 +72,11 @@ fn extract_with_grammar(
         source,
         file: ExtractedFile::default(),
         seen_edges: HashSet::new(),
+        scopes: JsScopes::collect(tree.root_node(), source),
+        follows_types: lang_label == "JavaScript",
     };
     collector.walk_iterative(tree.root_node());
+    collector.file.types = collector.scopes.describe_types();
     Ok(collector.file)
 }
 
@@ -92,17 +96,20 @@ struct WalkFrame<'tree> {
     leading_doc: String,
 }
 
-struct JsCollector<'a> {
+struct JsCollector<'a, 'tree> {
     source: &'a str,
     file: ExtractedFile,
-    seen_edges: HashSet<(Option<usize>, EdgeKind, String, u32)>,
+    seen_edges: HashSet<EdgeKey>,
+    scopes: JsScopes<'tree, 'a>,
+    /// The calls of TypeScript files are still linked by name.
+    follows_types: bool,
 }
 
-impl<'a> JsCollector<'a> {
+impl<'a, 'tree> JsCollector<'a, 'tree> {
     /// Iterative AST traversal backed by an explicit heap stack with a strict depth cap,
     /// `Rc<str>` scopes, flattened `else if` / `binary_expression` chains, and O(1)
     /// slice-based comment lookup (avoiding O(depth) `prev_sibling()` calls).
-    fn walk_iterative<'tree>(&mut self, root: Node<'tree>) {
+    fn walk_iterative(&mut self, root: Node<'tree>) {
         let mut stack = vec![WalkFrame {
             node: root,
             parent_symbol_index: None,
@@ -230,7 +237,7 @@ impl<'a> JsCollector<'a> {
                         let line = node.start_position().row as u32 + 1;
                         let src = enclosing_callable_index.or(parent_symbol_index);
                         let (kind, target) = classify_module_specifier(&spec);
-                        self.push_edge(src, target, kind, line);
+                        self.push_edge(src, target, kind, line, None);
                     }
 
                     if depth < MAX_AST_DEPTH {
@@ -492,13 +499,13 @@ impl<'a> JsCollector<'a> {
                         if depth < MAX_AST_DEPTH
                             && let Some(body) = node.child_by_field_name("body")
                         {
-                            self.push_children_with_docs(
+                            self.push_function(
                                 &mut stack,
+                                node,
                                 body,
                                 Some(idx),
                                 scope_prefix,
                                 current_class,
-                                false,
                                 Some(idx),
                                 in_ambient,
                                 depth + 1,
@@ -561,13 +568,13 @@ impl<'a> JsCollector<'a> {
                             if depth < MAX_AST_DEPTH
                                 && let Some(body) = node.child_by_field_name("body")
                             {
-                                self.push_children_with_docs(
+                                self.push_function(
                                     &mut stack,
+                                    node,
                                     body,
                                     Some(idx),
                                     scope_prefix,
                                     current_class,
-                                    false,
                                     Some(idx),
                                     in_ambient,
                                     depth + 1,
@@ -578,13 +585,13 @@ impl<'a> JsCollector<'a> {
                     } else if depth < MAX_AST_DEPTH
                         && let Some(body) = node.child_by_field_name("body")
                     {
-                        self.push_children_with_docs(
+                        self.push_function(
                             &mut stack,
+                            node,
                             body,
                             parent_symbol_index,
                             scope_prefix,
                             current_class,
-                            false,
                             enclosing_callable_index,
                             in_ambient,
                             depth + 1,
@@ -660,13 +667,13 @@ impl<'a> JsCollector<'a> {
                                 if depth < MAX_AST_DEPTH
                                     && let Some(body) = unwrapped.child_by_field_name("body")
                                 {
-                                    self.push_children_with_docs(
+                                    self.push_function(
                                         &mut stack,
+                                        unwrapped,
                                         body,
                                         Some(idx),
                                         scope_prefix,
                                         current_class,
-                                        false,
                                         Some(idx),
                                         in_ambient,
                                         depth + 1,
@@ -747,13 +754,13 @@ impl<'a> JsCollector<'a> {
                                         if depth < MAX_AST_DEPTH
                                             && let Some(body) = unwrapped.child_by_field_name("body")
                                         {
-                                            self.push_children_with_docs(
+                                            self.push_function(
                                                 &mut stack,
+                                                unwrapped,
                                                 body,
                                                 Some(idx),
                                                 scope_prefix.clone(),
                                                 current_class.clone(),
-                                                false,
                                                 Some(idx),
                                                 in_ambient,
                                                 depth + 1,
@@ -921,13 +928,13 @@ impl<'a> JsCollector<'a> {
                             if depth < MAX_AST_DEPTH
                                 && let Some(body) = unwrapped.child_by_field_name("body")
                             {
-                                self.push_children_with_docs(
+                                self.push_function(
                                     &mut stack,
+                                    unwrapped,
                                     body,
                                     Some(idx),
                                     scope_prefix,
                                     current_class,
-                                    false,
                                     Some(idx),
                                     in_ambient,
                                     depth + 1,
@@ -957,7 +964,7 @@ impl<'a> JsCollector<'a> {
                         let line = node.start_position().row as u32 + 1;
                         let src = enclosing_callable_index.or(parent_symbol_index);
                         let (kind, target) = classify_module_specifier(&spec);
-                        self.push_edge(src, target, kind, line);
+                        self.push_edge(src, target, kind, line, None);
                     }
                     continue;
                 }
@@ -976,7 +983,7 @@ impl<'a> JsCollector<'a> {
                                 && let Some(spec) = extract_string_literal(first_arg, self.source)
                             {
                                 let (kind, target) = classify_module_specifier(&spec);
-                                self.push_edge(src, target, kind, line);
+                                self.push_edge(src, target, kind, line, None);
                             }
                         } else {
                             match func_node.kind() {
@@ -984,7 +991,14 @@ impl<'a> JsCollector<'a> {
                                     if let Some(name) = self.node_text(func_node)
                                         && !is_noisy_call(&name)
                                     {
-                                        self.push_edge(src, name, EdgeKind::Calls, line);
+                                        let receiver = self.scopes.callee_receiver(func_node);
+                                        self.push_edge(
+                                            src,
+                                            name,
+                                            EdgeKind::Calls,
+                                            line,
+                                            Some(receiver),
+                                        );
                                     }
                                 }
                                 "member_expression" => {
@@ -1015,7 +1029,8 @@ impl<'a> JsCollector<'a> {
                             && !name.is_empty()
                             && !is_noisy_constructor(&name)
                         {
-                            self.push_edge(src, name, EdgeKind::Calls, line);
+                            let receiver = self.scopes.callee_receiver(ctor);
+                            self.push_edge(src, name, EdgeKind::Calls, line, Some(receiver));
                         }
                     }
                 }
@@ -1024,7 +1039,8 @@ impl<'a> JsCollector<'a> {
                         let line = node.start_position().row as u32 + 1;
                         let src = enclosing_callable_index.or(parent_symbol_index);
                         if let Some(comp) = extract_jsx_component_name(name_node, self.source) {
-                            self.push_edge(src, comp, EdgeKind::Calls, line);
+                            let receiver = self.scopes.callee_receiver(name_node);
+                            self.push_edge(src, comp, EdgeKind::Calls, line, Some(receiver));
                         }
                     }
                 }
@@ -1050,7 +1066,7 @@ impl<'a> JsCollector<'a> {
 
     fn emit_member_call(
         &mut self,
-        member: Node,
+        member: Node<'tree>,
         src: Option<usize>,
         current_class: Option<&str>,
         line: u32,
@@ -1064,13 +1080,14 @@ impl<'a> JsCollector<'a> {
         if prop_name.is_empty() {
             return;
         }
+        let receiver = self.scopes.callee_receiver(member);
         let obj_node = member.child_by_field_name("object");
         if let Some(obj) = obj_node {
             if obj.kind() == "this"
                 && let Some(cls) = current_class
             {
                 let dst = format!("{cls}::{prop_name}");
-                self.push_edge(src, dst, EdgeKind::Calls, line);
+                self.push_edge(src, dst, EdgeKind::Calls, line, Some(receiver));
                 return;
             }
             if obj.kind() == "identifier"
@@ -1081,12 +1098,59 @@ impl<'a> JsCollector<'a> {
             }
         }
         if !is_noisy_method(&prop_name) {
-            self.push_edge(src, prop_name, EdgeKind::Calls, line);
+            self.push_edge(src, prop_name, EdgeKind::Calls, line, Some(receiver));
+        }
+    }
+
+    /// Pushes what a function does: its body, `helper()` for `() => helper()`, and the default
+    /// values of its parameters.
+    #[allow(clippy::too_many_arguments)]
+    fn push_function(
+        &self,
+        stack: &mut Vec<WalkFrame<'tree>>,
+        function: Node<'tree>,
+        body: Node<'tree>,
+        parent_symbol_index: Option<usize>,
+        scope_prefix: Option<Rc<str>>,
+        current_class: Option<Rc<str>>,
+        enclosing_callable_index: Option<usize>,
+        in_ambient: bool,
+        depth: usize,
+    ) {
+        let is_block = body.kind() == "statement_block";
+        let parts = [Some(body).filter(|_| !is_block), function.child_by_field_name("parameters")];
+        if is_block {
+            self.push_children_with_docs(
+                stack,
+                body,
+                parent_symbol_index,
+                scope_prefix.clone(),
+                current_class.clone(),
+                false,
+                enclosing_callable_index,
+                in_ambient,
+                depth,
+            );
+        }
+        for node in parts.into_iter().flatten() {
+            stack.push(WalkFrame {
+                node,
+                parent_symbol_index,
+                scope_prefix: scope_prefix.clone(),
+                current_class: current_class.clone(),
+                in_class_body: false,
+                enclosing_callable_index,
+                outer_span_node: None,
+                is_exported: false,
+                in_ambient,
+                depth,
+                leading_doc: String::new(),
+            });
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_children_with_docs<'tree>(
+    fn push_children_with_docs(
         &self,
         stack: &mut Vec<WalkFrame<'tree>>,
         parent: Node<'tree>,
@@ -1163,15 +1227,17 @@ impl<'a> JsCollector<'a> {
         dst_name: String,
         kind: EdgeKind,
         line: u32,
+        receiver: Option<String>,
     ) {
-        let key = (src_symbol_index, kind, dst_name.clone(), line);
+        let receiver = receiver.filter(|_| self.follows_types);
+        let key = (src_symbol_index, kind, dst_name.clone(), line, receiver.clone());
         if self.seen_edges.insert(key) {
             self.file.edges.push(ExtractedEdge {
                 src_symbol_index,
                 dst_name,
                 kind,
                 line,
-                receiver: None,
+                receiver,
             });
         }
     }
@@ -1208,14 +1274,14 @@ fn is_doc_target_kind(kind: &str) -> bool {
     )
 }
 
-fn is_callable_expr(node: Node) -> bool {
+pub(super) fn is_callable_expr(node: Node) -> bool {
     matches!(
         node.kind(),
         "arrow_function" | "function_expression" | "function" | "generator_function"
     )
 }
 
-fn unwrap_expr(mut node: Node) -> Node {
+pub(super) fn unwrap_expr(mut node: Node) -> Node {
     loop {
         match node.kind() {
             "parenthesized_expression" => {
@@ -1280,7 +1346,7 @@ fn extract_string_literal(node: Node, source: &str) -> Option<String> {
     }
 }
 
-fn strip_quotes(s: &str) -> &str {
+pub(super) fn strip_quotes(s: &str) -> &str {
     if s.len() >= 2
         && ((s.starts_with('"') && s.ends_with('"'))
             || (s.starts_with('\'') && s.ends_with('\''))
@@ -1678,6 +1744,44 @@ mod tests {
     use crate::db::Database;
     use crate::model::Confidence;
     use crate::scanner::scan_repo;
+
+    #[test]
+    fn calls_of_short_functions_and_default_values_are_seen() {
+        let source = "const one = () => helper(1);
+export const two = async (a = start()) => new Motion(a);
+class Motion {
+    size = () => this.at();
+    at(b = other()) {}
+}
+function go({ c = last() } = {}) {}
+const obj = { run: () => done() };
+";
+        for file in [
+            JavaScriptExtractor.extract(source).unwrap(),
+            TypeScriptExtractor.extract(source).unwrap(),
+        ] {
+            let calls: Vec<(&str, &str)> = file
+                .edges
+                .iter()
+                .filter(|edge| edge.kind == EdgeKind::Calls)
+                .map(|edge| {
+                    let from = edge.src_symbol_index.map_or("", |i| &file.symbols[i].name);
+                    (from, edge.dst_name.as_str())
+                })
+                .collect();
+            for call in [
+                ("one", "helper"),
+                ("two", "start"),
+                ("two", "Motion"),
+                ("size", "Motion::at"),
+                ("at", "other"),
+                ("go", "last"),
+                ("", "done"),
+            ] {
+                assert_eq!(calls.iter().filter(|c| **c == call).count(), 1, "{call:?} in {calls:?}");
+            }
+        }
+    }
 
     #[test]
     fn extracts_js_functions_arrows_classes_commonjs_imports_and_filters_noise() {

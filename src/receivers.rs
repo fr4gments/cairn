@@ -3,6 +3,8 @@
 //! Python has its own rules, in `db.rs`.
 
 mod cpp;
+mod js;
+mod js_lib;
 mod rust;
 mod trail;
 mod type_expr;
@@ -58,12 +60,16 @@ pub struct Receivers<'a> {
     cpp_named_stmt: RefCell<Statement<'a>>,
     cpp_inside_stmt: RefCell<Statement<'a>>,
     cpp_class_stmt: RefCell<Statement<'a>>,
+    js_symbol_stmt: RefCell<Statement<'a>>,
+    js_kind_stmt: RefCell<Statement<'a>>,
+    js_class_stmt: RefCell<Statement<'a>>,
     file_by_path: &'a HashMap<String, i64>,
     /// Path and language.
     file_info: &'a HashMap<i64, (String, String)>,
     known: RefCell<HashMap<(i64, String), Target>>,
     rust: rust::Memory,
     cpp: cpp::Memory,
+    js: js::Memory,
     /// Packages known from their manifest.
     manifests: OnceCell<Vec<Package>>,
     /// Zig package name -> `(file that declares it, type)`.
@@ -136,11 +142,29 @@ impl<'a> Receivers<'a> {
                  WHERE s.qualified_name >= ?1 AND s.qualified_name < ?2 AND f.language = 'cpp'
                    AND s.kind = 'mod'",
             )?,
+            // Without the functions declared in a function, unless their line is given.
+            js_symbol_stmt: prepare(
+                "SELECT s.id, s.kind, s.is_declaration FROM symbols s
+                 LEFT JOIN symbols p ON p.id = s.parent_id
+                 WHERE s.file_id = ?1 AND s.qualified_name = ?2
+                   AND CASE WHEN ?3 IS NULL
+                       THEN s.kind != 'fn' OR coalesce(p.kind, '') NOT IN ('fn', 'method')
+                       ELSE s.start_line = ?3 END
+                   AND (?4 IS NULL OR p.start_line = ?4)
+                 ORDER BY s.id",
+            )?,
+            js_kind_stmt: prepare("SELECT kind FROM symbols WHERE id = ?1")?,
+            js_class_stmt: prepare(
+                "SELECT DISTINCT s.file_id FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.qualified_name = ?1 AND s.kind IN ('class', 'interface')
+                   AND f.language IN ('javascript', 'typescript')",
+            )?,
             file_by_path,
             file_info,
             known: RefCell::new(HashMap::new()),
             rust: rust::Memory::default(),
             cpp: cpp::Memory::default(),
+            js: js::Memory::default(),
             manifests: OnceCell::new(),
             packages: OnceCell::new(),
             path_names: OnceCell::new(),
@@ -162,6 +186,9 @@ impl<'a> Receivers<'a> {
         match self.language(src_file) {
             "rust" => return self.resolve_rust(src_file, dst_name, receiver, by_name_only),
             "cpp" => return self.resolve_cpp(src_file, dst_name, receiver, by_name_only),
+            "javascript" | "typescript" => {
+                return self.resolve_js(src_file, dst_name, receiver, by_name_only);
+            }
             _ => {}
         }
         let member = dst_name.rsplit("::").next().unwrap_or(dst_name);
@@ -1545,6 +1572,428 @@ void f(Base& b, Leaf& l, Pool& p) {
         let start = std::time::Instant::now();
         let mut repo = Repo::new("cpp-loops", "cpp", &[("a.cpp", &text)]);
         repo.check_against_new_index("a.cpp");
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn js_calls_link_only_to_what_they_are_made_on() {
+        let links = links_of_last(
+            "js-recv",
+            "js",
+            &[
+                (
+                    "src/motion.js",
+                    "class Base { at() {} only() {} }
+export class Motion extends Base {
+    #turn = 0;
+    constructor() { super(); this.cache = new Pool(); this.items = [new Motion()]; }
+    at() {}
+    get next() { return new Motion(); }
+    static make() { return new Motion(); }
+}
+export class Pool { at() {} get() {} }
+export const pools = new Map([['a', new Pool()]]);
+export default function build() { return { motion: Motion.make(), run() {}, build }; }
+",
+                ),
+                (
+                    "src/index.js",
+                    "export * from './motion.js';\nexport { default as start } from './motion.js';\n",
+                ),
+                (
+                    "src/use.js",
+                    "import np, { where } from 'numpy';
+import build, { Motion, Pool as Tank } from './motion.js';
+import * as all from './index.js';
+class Fast extends Motion {
+    go() { this.at(); this.only(); super.at(); this.cache.at(); this.missing(); }
+}
+export function use(unknown, { part }, motion = new Motion()) {
+    np.add.at(); where().at();
+    [1].at(0); 'a'.at(0); document.at(); new Map().get('a');
+    unknown.at(); part.at();
+    motion.cache.at();
+    motion.next.at();
+    for (const m of motion.items) m.at();
+    motion.items.forEach(m => m.cache.at());
+    motion.items.map(m => m.cache).at(0);
+    const tank = new Tank(); tank.at(); tank?.at();
+    const { cache, items: [first] } = motion; cache.at(); first.at();
+    build().motion.at();
+    build().run();
+    build().build();
+    all.start(); all.Motion.make().at(); all.missing();
+    const local = () => new Tank(); local().at(); local();
+    function inner() { return motion; } inner().at();
+    let later; later = new Tank(); later.at();
+    (motion ?? null).at(); (unknown || motion).at();
+    let either = unknown ? new Motion() : new Tank(); either.at();
+    fetch('a'); at();
+    motion.at.call(motion); const bound = tank.at.bind(tank); bound();
+}
+async function wait() {
+    const load = async () => new Tank();
+    (await load()).at(); load().then(t => t.at()); load().at();
+    const module = await import('./motion.js'); module.Motion.make().at();
+}
+",
+                ),
+            ],
+        );
+        assert_eq!(
+            links,
+            [
+                "5 Fast::at exact src/motion.js:Motion::at",
+                "5 Fast::missing unresolved",
+                "5 Fast::only exact src/motion.js:Base::only",
+                "5 at exact src/motion.js:Motion::at",
+                "5 at exact src/motion.js:Pool::at",
+                "7 Motion exact src/motion.js:Motion",
+                "8 at external",
+                "8 at external",
+                "8 where external",
+                "9 at external",
+                "9 at external",
+                "10 at ambiguous src/motion.js:Base::at",
+                "11 at exact src/motion.js:Pool::at",
+                "12 at exact src/motion.js:Motion::at",
+                "13 at exact src/motion.js:Motion::at",
+                "14 at exact src/motion.js:Pool::at",
+                "15 at external",
+                "16 Tank exact src/motion.js:Pool",
+                "16 at exact src/motion.js:Pool::at",
+                "17 at exact src/motion.js:Pool::at",
+                "17 at exact src/motion.js:Motion::at",
+                "18 at exact src/motion.js:Motion::at",
+                "18 build exact src/motion.js:build",
+                "19 build exact src/motion.js:build",
+                "19 run unresolved",
+                "20 build exact src/motion.js:build",
+                "20 build exact src/motion.js:build",
+                "21 at exact src/motion.js:Motion::at",
+                "21 make exact src/motion.js:Motion::make",
+                "21 missing unresolved",
+                "21 start exact src/motion.js:build",
+                "22 Tank exact src/motion.js:Pool",
+                "22 at exact src/motion.js:Pool::at",
+                "22 local unresolved",
+                "23 at exact src/motion.js:Motion::at",
+                "23 inner exact src/use.js:inner",
+                "24 Tank exact src/motion.js:Pool",
+                "24 at exact src/motion.js:Pool::at",
+                "25 at exact src/motion.js:Motion::at",
+                "25 at ambiguous src/motion.js:Base::at",
+                "26 Motion exact src/motion.js:Motion",
+                "26 Tank exact src/motion.js:Pool",
+                "26 at ambiguous src/motion.js:Motion::at",
+                "27 at external",
+                "27 fetch external",
+                "28 bound exact src/motion.js:Pool::at",
+                "31 Tank exact src/motion.js:Pool",
+                "32 at exact src/motion.js:Pool::at",
+                "32 at exact src/motion.js:Pool::at",
+                "32 at external",
+                "32 load unresolved",
+                "33 at exact src/motion.js:Motion::at",
+                "33 make exact src/motion.js:Motion::make",
+            ]
+        );
+    }
+
+    #[test]
+    fn js_methods_that_a_derived_class_defines_again_are_uncertain() {
+        let links = links_of_last(
+            "js-virtual",
+            "js",
+            &[
+                (
+                    "base.js",
+                    "export class Base { draw() {} #at() {} go() { this.draw(); this.#at(); } }\n",
+                ),
+                (
+                    "leaf.js",
+                    "import { Base } from './base';\nimport { Out } from 'out';
+class Leaf extends Base { draw() { super.draw(); } #at() {} }
+class Other extends Out { draw() {} go() { this.draw(); this.missing(); super.on().draw(); } }
+function go(base = new Base(), leaf = new Leaf()) { base.draw(); leaf.draw(); leaf.go(); }
+",
+                ),
+            ],
+        );
+        assert_eq!(
+            links,
+            [
+                "3 draw exact base.js:Base::draw",
+                "4 Other::draw exact leaf.js:Other::draw",
+                "4 Other::missing external",
+                "4 draw ambiguous leaf.js:Leaf::draw",
+                "4 on external",
+                "5 Base exact base.js:Base",
+                "5 Leaf exact leaf.js:Leaf",
+                "5 draw ambiguous base.js:Base::draw",
+                "5 draw exact leaf.js:Leaf::draw",
+                "5 go exact base.js:Base::go",
+            ]
+        );
+    }
+
+    #[test]
+    fn js_modules_are_followed_in_every_style() {
+        let motion = "class Motion { at() {} }\nfunction make() { return new Motion(); }\n";
+        let common = format!("{motion}module.exports = Motion;\nmodule.exports.make = make;\n");
+        let names = format!("{motion}module.exports = {{ Motion, make, other: 1 }};\n");
+        let exports = format!(
+            "{motion}exports.make = make;\nexports.build = function () {{ return new Motion(); }};\n"
+        );
+        let links = links_of_last(
+            "js-modules",
+            "js",
+            &[
+                ("common.js", &common),
+                ("names.js", &names),
+                ("exports.cjs", &exports),
+                ("own/util.js", "export function make() {}\n"),
+                ("own/src/lib/math.js", "export const add = (a) => a;\n"),
+                (
+                    "own/jsconfig.json",
+                    "{ \"compilerOptions\": { \"paths\": { \"@/*\": [\"./*\"] } } } // end",
+                ),
+                (
+                    "tool/package.json",
+                    "{ \"name\": \"@me/tool\", \"main\": \"dist/main.js\", \"dependencies\": { \"make\": \"1\" } }",
+                ),
+                (
+                    "tool/src/main.js",
+                    "export default class Tool { at() {} }\n",
+                ),
+                (
+                    "own/use.js",
+                    "const Motion = require('../common');
+const { make } = require('../common.js');
+const names = require('../names');
+const { build, make: other } = require('../exports.cjs');
+import { make as own } from '@/util';
+import { add } from '$lib/math.js';
+import Tool from '@me/tool';
+import make2 from 'make';
+import { make as lost } from '@/lost';
+import { make as gone } from './gone.js';
+import { make as node } from 'node:make';
+new Motion().at(); Motion.make().at();
+make().at();
+names.make().at(); new names.Motion(); names.other();
+build().at(); other().at();
+own(); add(1); new Tool().at();
+make2(); node(); node().at();
+lost(); gone();
+require('../names').make();
+names.missing();
+",
+                ),
+            ],
+        );
+        assert_eq!(
+            links,
+            [
+                "12 Motion exact common.js:Motion",
+                "12 at exact common.js:Motion::at",
+                "12 at exact common.js:Motion::at",
+                "12 make exact common.js:make",
+                "13 at exact common.js:Motion::at",
+                "13 make exact common.js:make",
+                "14 Motion exact names.js:Motion",
+                "14 at exact names.js:Motion::at",
+                "14 make exact names.js:make",
+                "14 other external",
+                "15 at exact exports.cjs:Motion::at",
+                "15 at exact exports.cjs:Motion::at",
+                "15 build exact exports.cjs:build",
+                "15 other exact exports.cjs:make",
+                "16 Tool exact tool/src/main.js:Tool",
+                "16 add exact own/src/lib/math.js:add",
+                "16 at exact tool/src/main.js:Tool::at",
+                "16 own exact own/util.js:make",
+                "17 at external",
+                "17 make2 external",
+                "17 node external",
+                "18 gone unresolved",
+                "18 lost unresolved",
+                "19 make exact names.js:make",
+                "20 missing unresolved",
+            ]
+        );
+    }
+
+    #[test]
+    fn js_files_that_are_not_modules_share_their_names() {
+        let links = links_of_last(
+            "js-scripts",
+            "js",
+            &[
+                (
+                    "motion.js",
+                    "function Motion() { this.cache = new Pool(); }
+Motion.prototype.at = function () { this.cache.at(); this.go(); };
+Motion.prototype.go = function () {};
+var motion = new Motion();
+(function () { window.shared = { at: help }; function help() {} })();
+",
+                ),
+                ("pool.js", "class Pool { at() {} }\n"),
+                (
+                    "module.js",
+                    "export function hidden() {}\nexport class Hidden { at() {} }\n",
+                ),
+                (
+                    "page.js",
+                    "motion.cache.at(); motion.at();
+new Pool().at(); shared.at(); window.shared.at();
+hidden(); new Hidden().at();
+/** @param {Pool} pool  @param {Hidden} other  @param {Lost} lost */
+function go(pool, other, lost) { pool.at(); other.at(); lost.at(); }
+/** @type {Map<string, Hidden>} */
+const all = make();
+all.get('a').at();
+",
+                ),
+            ],
+        );
+        assert_eq!(
+            links,
+            [
+                "1 at exact pool.js:Pool::at",
+                "1 at unresolved",
+                "2 Pool exact pool.js:Pool",
+                "2 at exact pool.js:Pool::at",
+                "2 at exact motion.js:help",
+                "2 at exact motion.js:help",
+                "3 Hidden ambiguous module.js:Hidden",
+                "3 at external",
+                "3 hidden ambiguous module.js:hidden",
+                "5 at exact pool.js:Pool::at",
+                "5 at exact module.js:Hidden::at",
+                "5 at ambiguous module.js:Hidden::at",
+                "7 make external",
+                "8 at exact module.js:Hidden::at",
+            ]
+        );
+    }
+
+    #[test]
+    fn js_changes_elsewhere_change_the_links() {
+        let motion = "export class Motion { constructor() { this.cache = new Pool(); } at() {} }
+export class Pool { at() {} }
+";
+        let index = "export * from './motion.js';\n";
+        let files = [
+            ("motion.js", motion),
+            ("index.js", index),
+            ("leaf.js", "\n"),
+            ("script.js", "\n"),
+            (
+                "user.js",
+                "import { Motion } from './index.js';
+import { Motion as Other } from 'tool';
+const motion = new Motion();
+motion.at();
+motion.cache.at();
+new Other().at();
+shared.at();
+",
+            ),
+        ];
+        let mut repo = Repo::new("js-changes", "js", &files);
+        let links = repo.links("user.js");
+        assert_eq!(
+            links,
+            [
+                "3 Motion exact motion.js:Motion",
+                "4 at exact motion.js:Motion::at",
+                "5 at exact motion.js:Pool::at",
+                "6 Other external",
+                "6 at external",
+                "7 at external",
+            ]
+        );
+        for (path, before, after, line, link) in [
+            // The type of a field.
+            (
+                "motion.js",
+                motion,
+                "export class Motion { constructor() { this.cache = new Map(); } at() {} }\nexport class Pool { at() {} }\n",
+                2,
+                "5 at external",
+            ),
+            // Another class behind the same import.
+            (
+                "index.js",
+                index,
+                "export { Pool as Motion } from './motion.js';\n",
+                1,
+                "4 at exact motion.js:Pool::at",
+            ),
+            // A class that defines the method again.
+            (
+                "leaf.js",
+                "\n",
+                "import { Motion } from './motion.js';\nclass Leaf extends Motion { at() {} }\n",
+                1,
+                "4 at ambiguous motion.js:Motion::at",
+            ),
+            // A name for every file.
+            (
+                "script.js",
+                "\n",
+                "class Shared { at() {} }\nvar shared = new Shared();\n",
+                5,
+                "7 at exact script.js:Shared::at",
+            ),
+        ] {
+            repo.write(path, after);
+            assert_eq!(repo.links("user.js")[line], link, "{path}");
+            repo.check_against_new_index("user.js");
+            repo.write(path, before);
+            assert_eq!(repo.links("user.js"), links, "{path}");
+        }
+        // A file and a manifest that give a place to `tool`.
+        repo.write("tool/main.js", "export class Motion { at() {} }\n");
+        repo.check_against_new_index("user.js");
+        repo.write(
+            "tool/package.json",
+            "{ \"name\": \"tool\", \"main\": \"main.js\" }",
+        );
+        assert_eq!(
+            repo.links("user.js")[4],
+            "6 at exact tool/main.js:Motion::at"
+        );
+        repo.check_against_new_index("user.js");
+        repo.remove("tool/main.js");
+        assert_eq!(
+            repo.links("user.js")[4],
+            "6 at ambiguous motion.js:Motion::at"
+        );
+        repo.check_against_new_index("user.js");
+    }
+
+    #[test]
+    fn js_values_that_go_round_in_circles_end() {
+        let count = 60;
+        let mut text = String::new();
+        for i in 0..count {
+            let (next, other) = ((i + 1) % count, (i + 7) % count);
+            text += &format!(
+                "function f{i}() {{ return f{next}().x || f{other}() || f{next}(); }}\n\
+                 class C{i} extends C{next} {{ go() {{ return this.go().go(); }} }}\n\
+                 let v{i} = v{next}; v{i} = v{other}; f{i}().at(); v{i}.at(); new C{i}().go().at();\n"
+            );
+        }
+        text += "class Lone { at() {} }\n";
+        for i in 0..2000 {
+            text += &format!("let w{i} = w{}; w{i}.at();\n", i + 1);
+        }
+        let start = std::time::Instant::now();
+        let mut repo = Repo::new("js-loops", "js", &[("a.js", &text)]);
+        repo.check_against_new_index("a.js");
         assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
 }
