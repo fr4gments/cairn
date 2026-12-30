@@ -210,6 +210,12 @@ pub struct ExtractedFile {
     /// (`Motion::init()`), target of an alias (`Vec3`), root file of a package (`%lucid`). Types
     /// are written like `ExtractedEdge::receiver`, as seen from this file. In Rust, `*` holds the
     /// modules imported as a whole, and a leading `-` marks an import that is not `pub`.
+    ///
+    /// C++ also has marks: `*` for the namespaces that are used, `+` for the `.cpp` files that are
+    /// included, `Motion::^` for the base classes (all separated by `|`), `Pool::<>` for a class
+    /// whose template is specialized, `make::!` for a function that other files cannot call, and
+    /// `!` for a file that could not be read entirely. A type that starts with `=` is another name
+    /// of the same thing (`using a::make;`).
     pub types: Vec<(String, String)>,
 }
 
@@ -258,6 +264,12 @@ pub struct ExtractedEdge {
     /// Rust: the same as Zig, with paths from the module of the call (`@crate::Motion::new()`),
     /// and what holds the object in front: `~` for `Option`, `*` for `Vec`... (see
     /// `extract/rust_std.rs`), `[]` being the step that takes it out (`~@Motion::[]`).
+    ///
+    /// C++:
+    /// - `@a::Pool/motions::[]`: a path looked up from the namespaces and classes around the call
+    ///   (see `receivers/type_expr.rs`), `&` in front standing for a pointer;
+    /// - `@a::Pool/`: no object, the call is made there (`at()`);
+    /// - `@a::Motion::`: the class or namespace is written in the call (`Motion::at()`).
     pub receiver: Option<String>,
 }
 

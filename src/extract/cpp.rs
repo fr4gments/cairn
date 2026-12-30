@@ -4,7 +4,8 @@ use std::rc::Rc;
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
-use crate::extract::{LanguageExtractor, parse_with_timeout, truncate_name};
+use crate::extract::cpp_scope::CppScopes;
+use crate::extract::{EdgeKey, LanguageExtractor, parse_with_timeout, truncate_name};
 use crate::model::{EdgeKind, ExtractedEdge, ExtractedFile, ExtractedSymbol, Language, SymbolKind};
 
 pub struct CppExtractor;
@@ -26,8 +27,10 @@ impl LanguageExtractor for CppExtractor {
             source,
             file: ExtractedFile::default(),
             seen_edges: HashSet::new(),
+            scopes: CppScopes::collect(tree.root_node(), source),
         };
         collector.walk_iterative(tree.root_node());
+        collector.file.types = collector.scopes.types;
         Ok(collector.file)
     }
 }
@@ -46,16 +49,17 @@ struct WalkFrame<'tree> {
     leading_doc: String,
 }
 
-struct CppCollector<'a> {
+struct CppCollector<'a, 'tree> {
     source: &'a str,
     file: ExtractedFile,
-    seen_edges: HashSet<(Option<usize>, EdgeKind, String, u32)>,
+    seen_edges: HashSet<EdgeKey>,
+    scopes: CppScopes<'tree, 'a>,
 }
 
-impl<'a> CppCollector<'a> {
+impl<'a, 'tree> CppCollector<'a, 'tree> {
     /// Iterative AST traversal backed by an explicit heap stack with a strict depth cap
     /// and O(1) slice-based comment lookup (avoiding O(depth) `prev_sibling()` calls).
-    fn walk_iterative<'tree>(&mut self, root: Node<'tree>) {
+    fn walk_iterative(&mut self, root: Node<'tree>) {
         let mut stack = vec![WalkFrame {
             node: root,
             parent_symbol_index: None,
@@ -482,6 +486,7 @@ impl<'a> CppCollector<'a> {
                                     target,
                                     EdgeKind::IncludesFile,
                                     line,
+                                    None,
                                 );
                             }
                         } else if path_node.kind() == "system_lib_string" {
@@ -496,6 +501,7 @@ impl<'a> CppCollector<'a> {
                                     target,
                                     EdgeKind::Imports,
                                     line,
+                                    None,
                                 );
                             }
                         }
@@ -509,7 +515,15 @@ impl<'a> CppCollector<'a> {
                         && !is_stdlib_noise(&target)
                     {
                         let line = node.start_position().row as u32 + 1;
-                        self.push_edge(enclosing_callable_index, target, EdgeKind::Calls, line);
+                        let scope = current_class.as_deref().or(scope_prefix.as_deref());
+                        let receiver = self.scopes.callee_receiver(callee, scope.unwrap_or(""));
+                        self.push_edge(
+                            enclosing_callable_index,
+                            target,
+                            EdgeKind::Calls,
+                            line,
+                            receiver,
+                        );
                     }
                     // Always continue walking children so nested/chained calls are extracted.
                 }
@@ -606,7 +620,7 @@ impl<'a> CppCollector<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_children_with_docs<'tree>(
+    fn push_children_with_docs(
         &self,
         stack: &mut Vec<WalkFrame<'tree>>,
         container: Node<'tree>,
@@ -699,14 +713,22 @@ impl<'a> CppCollector<'a> {
         idx
     }
 
-    fn push_edge(&mut self, src: Option<usize>, dst_name: String, kind: EdgeKind, line: u32) {
-        if self.seen_edges.insert((src, kind, dst_name.clone(), line)) {
+    fn push_edge(
+        &mut self,
+        src: Option<usize>,
+        dst_name: String,
+        kind: EdgeKind,
+        line: u32,
+        receiver: Option<String>,
+    ) {
+        let key = (src, kind, dst_name.clone(), line, receiver.clone());
+        if self.seen_edges.insert(key) {
             self.file.edges.push(ExtractedEdge {
                 src_symbol_index: src,
                 dst_name,
                 kind,
                 line,
-                receiver: None,
+                receiver,
             });
         }
     }
@@ -732,85 +754,89 @@ fn join_scope(prefix: Option<&str>, name: &str) -> String {
     }
 }
 
+/// What a declarator applies to: `at()` in `&at()`.
+pub(super) fn inner_declarator(node: Node<'_>) -> Option<Node<'_>> {
+    node.child_by_field_name("declarator").or_else(|| {
+        // The grammar gives no field name to this one.
+        let is_wrapper = matches!(
+            node.kind(),
+            "reference_declarator" | "parenthesized_declarator" | "attributed_declarator"
+        );
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).find(|child| {
+            let kind = child.kind();
+            is_wrapper
+                && (kind.ends_with("declarator")
+                    || kind.ends_with("identifier")
+                    || matches!(kind, "operator_name" | "destructor_name" | "template_function"))
+        })
+    })
+}
+
+/// Whether this declares a function, unlike `int (*callback)(int)`, which is a variable.
 fn has_function_declarator(mut node: Node<'_>) -> bool {
+    let mut is_function = false;
     for _ in 0..32 {
-        match node.kind() {
-            "function_declarator" => return true,
-            "pointer_declarator"
-            | "reference_declarator"
-            | "parenthesized_declarator"
-            | "attributed_declarator" => {
-                if let Some(inner) = node.child_by_field_name("declarator") {
-                    node = inner;
-                } else {
-                    return false;
-                }
+        is_function = match node.kind() {
+            "function_declarator" => true,
+            // What a function returns is written around it: `int (*make())(int)`.
+            "pointer_declarator" | "reference_declarator" | "array_declarator" => false,
+            "parenthesized_declarator" | "attributed_declarator" => is_function,
+            // `void (Motion::*method)(int)`
+            "qualified_identifier" => {
+                let name = node.child_by_field_name("name");
+                return is_function && name.is_none_or(|n| n.kind() != "pointer_type_declarator");
             }
-            _ => return false,
+            _ => return is_function,
+        };
+        match inner_declarator(node) {
+            Some(inner) => node = inner,
+            None => return is_function,
         }
     }
     false
 }
 
 /// Iteratively unwraps C++ declarators returning `(base_name, optional_qualifier)`.
-fn extract_declarator_name(mut node: Node<'_>, source: &str) -> Option<(String, Option<String>)> {
+pub(super) fn extract_declarator_name(
+    mut node: Node<'_>,
+    source: &str,
+) -> Option<(String, Option<String>)> {
+    let text = |node: Node<'_>| node.utf8_text(source.as_bytes()).ok().map(str::trim);
+    // `a`, then `Motion`, for `a::Motion::at`.
+    let mut scopes: Vec<String> = Vec::new();
     for _ in 0..32 {
-        match node.kind() {
+        let name = match node.kind() {
             "function_declarator"
             | "pointer_declarator"
             | "reference_declarator"
             | "parenthesized_declarator"
             | "attributed_declarator"
             | "array_declarator" => {
-                node = node.child_by_field_name("declarator")?;
+                node = inner_declarator(node)?;
+                continue;
             }
             "qualified_identifier" => {
-                let name_node = node.child_by_field_name("name")?;
-                let scope_node = node.child_by_field_name("scope");
-                let scope = scope_node
-                    .and_then(|s| s.utf8_text(source.as_bytes()).ok())
-                    .map(|s| s.trim().trim_start_matches("::").trim_end_matches("::").to_string())
-                    .filter(|s| !s.is_empty());
-                let raw_name = name_node.utf8_text(source.as_bytes()).ok()?.trim();
-                let clean_name = if name_node.kind() == "operator_name" {
-                    raw_name.to_string()
-                } else if name_node.kind() == "template_function" {
-                    name_node
-                        .child_by_field_name("name")
-                        .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-                        .unwrap_or(raw_name)
-                        .trim()
-                        .to_string()
-                } else {
-                    strip_template_args(raw_name)
-                };
-                if clean_name.is_empty() {
-                    return None;
+                if let Some(scope) = node.child_by_field_name("scope").and_then(text) {
+                    scopes.push(scope.trim_matches(':').to_string());
                 }
-                return Some((clean_name, scope));
+                node = node.child_by_field_name("name")?;
+                continue;
             }
-            "template_function" => {
-                let name = node
-                    .child_by_field_name("name")?
-                    .utf8_text(source.as_bytes())
-                    .ok()?
-                    .trim()
-                    .to_string();
-                if name.is_empty() {
-                    return None;
-                }
-                return Some((name, None));
-            }
+            "template_function" => text(node.child_by_field_name("name")?)?.to_string(),
+            "template_type" => strip_template_args(text(node)?),
             "identifier" | "field_identifier" | "type_identifier" | "destructor_name"
-            | "operator_name" => {
-                let name = node.utf8_text(source.as_bytes()).ok()?.trim().to_string();
-                if name.is_empty() {
-                    return None;
-                }
-                return Some((name, None));
+            | "operator_name" => text(node)?.to_string(),
+            // `operator bool() const`
+            "operator_cast" => {
+                let written = text(node)?.split('(').next()?;
+                written.split_whitespace().collect::<Vec<_>>().join(" ")
             }
             _ => return None,
-        }
+        };
+        scopes.retain(|scope| !scope.is_empty());
+        let scope = (!scopes.is_empty()).then(|| scopes.join("::"));
+        return (!name.is_empty()).then_some((name, scope));
     }
     None
 }
@@ -866,7 +892,7 @@ fn extract_callee_name(
     }
 }
 
-fn strip_template_args(s: &str) -> String {
+pub(super) fn strip_template_args(s: &str) -> String {
     let mut parts_out: Vec<String> = Vec::new();
     let mut depth = 0usize;
     let mut cur = String::new();
@@ -1150,6 +1176,53 @@ Vec3 Vec3::normalize() {
             assert!(sym.name.chars().count() <= crate::extract::MAX_NAME_CHARS);
             assert!(sym.qualified_name.chars().count() <= crate::extract::MAX_NAME_CHARS);
         }
+    }
+
+    #[test]
+    fn function_pointers_are_not_functions() {
+        let src = "struct A {
+  int (*callback)(int); void (A::*method)(int);
+  int (named)(int); int (*maker(int))(int); int (&list())[3]; int *plain(); int &ref();
+};
+int (*global)(int) = nullptr;
+void (A::*other)(int) = nullptr;
+int (*get(int x))(int) { return global; }
+";
+        let ext = CppExtractor.extract(src).unwrap();
+        let names: Vec<_> = ext.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["A", "named", "maker", "list", "plain", "ref", "get"]);
+    }
+
+    #[test]
+    fn indexes_conversion_operators_and_deeply_qualified_names() {
+        let src = "struct A { explicit operator bool() const { return at(); } bool at() const; };
+A::operator const  char*() const { return at() ? \"\" : 0; }
+const a::b::Motion& a::b::Motion::same() const { return *this; }
+a::Pool<int>::Handle a::Pool<int>::take(int i) { return at(i); }
+";
+        let ext = CppExtractor.extract(src).unwrap();
+        let names: Vec<_> = ext
+            .symbols
+            .iter()
+            .map(|s| s.qualified_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "A",
+                "A::operator bool",
+                "A::at",
+                "A::operator const char*",
+                "a::b::Motion::same",
+                "a::Pool::take"
+            ]
+        );
+        let calls: Vec<_> = ext
+            .edges
+            .iter()
+            .map(|e| (e.src_symbol_index, e.dst_name.as_str()))
+            .collect();
+        assert_eq!(calls, [(Some(1), "at"), (Some(3), "at"), (Some(5), "at")]);
     }
 
     #[test]

@@ -2,7 +2,10 @@
 //! `ExtractedEdge::receiver`): follows types from one declaration to the next, across files.
 //! Python has its own rules, in `db.rs`.
 
+mod cpp;
 mod rust;
+mod trail;
+mod type_expr;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -51,11 +54,16 @@ pub struct Receivers<'a> {
     trait_stmt: RefCell<Statement<'a>>,
     implementors_stmt: RefCell<Statement<'a>>,
     files_stmt: RefCell<Statement<'a>>,
+    cpp_symbol_stmt: RefCell<Statement<'a>>,
+    cpp_named_stmt: RefCell<Statement<'a>>,
+    cpp_inside_stmt: RefCell<Statement<'a>>,
+    cpp_class_stmt: RefCell<Statement<'a>>,
     file_by_path: &'a HashMap<String, i64>,
     /// Path and language.
     file_info: &'a HashMap<i64, (String, String)>,
     known: RefCell<HashMap<(i64, String), Target>>,
     rust: rust::Memory,
+    cpp: cpp::Memory,
     /// Packages known from their manifest.
     manifests: OnceCell<Vec<Package>>,
     /// Zig package name -> `(file that declares it, type)`.
@@ -110,10 +118,29 @@ impl<'a> Receivers<'a> {
                 "SELECT DISTINCT s.file_id, f.path FROM symbols s JOIN files f ON f.id = s.file_id
                  WHERE s.qualified_name = ?1 ORDER BY f.path",
             )?,
+            cpp_symbol_stmt: prepare(
+                "SELECT s.id, s.file_id, s.kind, s.is_declaration, coalesce(s.signature, '')
+                 FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.qualified_name = ?1 AND f.language = 'cpp' ORDER BY f.path, s.id",
+            )?,
+            cpp_named_stmt: prepare(
+                "SELECT s.file_id, s.qualified_name FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.name = ?1 AND f.language = 'cpp'",
+            )?,
+            cpp_class_stmt: prepare(
+                "SELECT DISTINCT s.qualified_name FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.name = ?1 AND s.kind IN ('class', 'struct') AND f.language = 'cpp'",
+            )?,
+            cpp_inside_stmt: prepare(
+                "SELECT 1 FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.qualified_name >= ?1 AND s.qualified_name < ?2 AND f.language = 'cpp'
+                   AND s.kind = 'mod'",
+            )?,
             file_by_path,
             file_info,
             known: RefCell::new(HashMap::new()),
             rust: rust::Memory::default(),
+            cpp: cpp::Memory::default(),
             manifests: OnceCell::new(),
             packages: OnceCell::new(),
             path_names: OnceCell::new(),
@@ -132,8 +159,10 @@ impl<'a> Receivers<'a> {
         if receiver == "?" {
             return Ok(guess(by_name_only));
         }
-        if self.language(src_file) == "rust" {
-            return self.resolve_rust(src_file, dst_name, receiver, by_name_only);
+        match self.language(src_file) {
+            "rust" => return self.resolve_rust(src_file, dst_name, receiver, by_name_only),
+            "cpp" => return self.resolve_cpp(src_file, dst_name, receiver, by_name_only),
+            _ => {}
         }
         let member = dst_name.rsplit("::").next().unwrap_or(dst_name);
         let found = match self.eval(src_file, receiver, MAX_STEPS)? {
@@ -366,6 +395,17 @@ pub fn names_in(receiver: &str) -> impl Iterator<Item = &str> {
         .filter(|name| !name.is_empty())
 }
 
+/// What a change of this declaration is known by: its last name, `*` for the `use module::*` of a
+/// file, and `^` when it can reach calls that do not name it: the base classes of a C++ class (a
+/// method may be redefined) and its operators (`[]`, `->`).
+pub fn declaration_marks(name: &str) -> impl Iterator<Item = &str> {
+    let last = names_in(name).last().unwrap_or("*");
+    let is_far_reaching = name.ends_with('^') || last == "operator";
+    [Some(last), is_far_reaching.then_some("^")]
+        .into_iter()
+        .flatten()
+}
+
 /// Adds to `changed` the names of the declarations whose type goes through a changed one, or
 /// through a package when `packages_changed`.
 pub fn extend_changed_names(
@@ -385,8 +425,11 @@ pub fn extend_changed_names(
         pending.retain(|(name, ty)| {
             let is_changed = packages_changed && ty.starts_with('%')
                 || names_in(ty).any(|n| changed.contains(n));
-            if is_changed && let Some(last) = names_in(name).last() {
-                changed.insert(last.to_string());
+            if is_changed {
+                // The names that `using namespace a;` brings are only followed in C++.
+                let marks =
+                    declaration_marks(name).map(|mark| if mark == "*" { "^" } else { mark });
+                changed.extend(marks.map(str::to_string));
             }
             !is_changed
         });
@@ -991,6 +1034,11 @@ fn f(r: Ring, k: f32) {
                 "class A:\n    def at(self): pass\n",
                 "def f(x):\n    x.at()\n",
             ),
+            (
+                "cpp",
+                "struct A { void at() {} };\n",
+                "void f() {\n  what(1).at();\n}\n",
+            ),
         ] {
             let [a, b, user] = ["a", "b", "user"].map(|name| format!("{name}.{ext}"));
             let mut repo = Repo::new("guess-order", ext, &[(&a, text), (&b, text), (&user, call)]);
@@ -1071,5 +1119,432 @@ fn f{i}(a: A{i}<u8>, t: T{i}) {{ a.at(); t.at(); missing(); lib::at(); }}\n"
             ["2 at exact a/src/lib.rs:A::at"]
         );
         repo.check_against_new_index("b/src/lib.rs");
+    }
+
+    const CPP_MOTION: &str = "#pragma once
+#include <vector>
+namespace a {
+struct Vec { Vec operator+(const Vec& o) const; float norm() const; };
+class Motion {
+public:
+  Vec at(float t) const;
+  virtual void draw();
+  Motion& append(const Motion& m);
+  Vec& operator[](int i);
+  int size() const;
+  static Motion load(const char* p);
+  friend Motion blend(const Motion& a, const Motion& b);
+};
+using MotionList = std::vector<Motion>;
+Motion make();
+class Walk : public Motion { public: void draw() override; void step(); };
+struct Pose : ext::Base { void hold(); };
+template <typename T> class Pool {
+public:
+  T* get(int i);
+  T& operator[](int i);
+  T* begin();
+  void clear();
+};
+template <typename T> class Handle { public: T* operator->(); void reset(); };
+}
+";
+
+    const CPP_MOTION_CPP: &str = "#include \"motion.h\"
+using namespace a;
+Vec Motion::at(float t) const { return Vec(); }
+void Motion::draw() { at(1.0f).norm(); }
+Motion& Motion::append(const Motion& m) { return *this; }
+Vec& Motion::operator[](int i) { static Vec v; return v; }
+int Motion::size() const { return 0; }
+Motion a::make() { return Motion(); }
+void Walk::draw() { Motion::draw(); step(); size(); }
+void Pose::hold() { grab(); at(1); }
+";
+
+    #[test]
+    fn cpp_calls_link_only_to_what_they_are_made_on() {
+        let links = links_of_last(
+            "cpp-recv",
+            "cpp",
+            &[
+                ("motion.h", CPP_MOTION),
+                ("motion.cpp", CPP_MOTION_CPP),
+                (
+                    "user.cpp",
+                    "#include \"motion.h\"
+struct Engine {
+  a::Pool<a::Motion> motions; std::unique_ptr<a::Walk> walk; std::map<std::string, a::Walk> walks;
+  a::Handle<a::Motion> current; a::MotionList list; ext::Device device;
+  a::Motion& active() { return motions[0]; }
+  void update();
+};
+void Engine::update() {
+  motions[0].at(1).norm();
+  motions.get(2)->append(active()).at(3);
+  walk->draw(); walk->step(); walk->size(); walk.reset();
+  for (auto& m : motions) m.at(2);
+  for (auto& [name, w] : walks) { w.at(1); name.size(); }
+  for (const auto& m : list) m.size();
+  current->at(2); current.reset(); list.size(); motions.clear();
+  device.size();
+  walks.find(\"x\")->second.step();
+  auto v = motions[0].at(1) + motions[1].at(2); v.norm();
+}
+using namespace a;
+int main() {
+  Engine e; e.active().at(1);
+  Motion m = make(); m.at(1); m.draw();
+  auto w = std::make_shared<Walk>(); w->at(1);
+  Motion* p = new Walk(); p->size(); static_cast<Walk*>(p)->step();
+  blend(m, m).at(1);
+  auto at = [&](int i) { return m; }; at(3);
+  np.at(3); ext::Thing t; t.at(3);
+  Motion::load(\"x\").at(1); a::Motion::load(\"y\").size();
+  using W = Walk; W ww; ww.step();
+  if (auto* q = &m) q->at(1);
+  std::string s; s.size(); s.at(0);
+  std::vector<std::vector<Motion*>> rows; rows[0][1]->at(1); rows[0].size();
+  unknown(m).at(1);
+  size(rows);
+}
+",
+                ),
+            ],
+        );
+        let at = "at exact motion.cpp:Motion::at";
+        let size = "size exact motion.cpp:Motion::size";
+        let expected = [
+            &format!("9 {at}"),
+            "9 norm exact motion.h:a::Vec::norm",
+            "10 active exact user.cpp:Engine::active",
+            "10 append exact motion.cpp:Motion::append",
+            &format!("10 {at}"),
+            "10 get exact motion.h:a::Pool::get",
+            "11 draw exact motion.cpp:Walk::draw",
+            "11 reset external",
+            &format!("11 {size}"),
+            "11 step exact motion.h:a::Walk::step",
+            &format!("12 {at}"),
+            &format!("13 {at}"),
+            "13 size external",
+            &format!("14 {size}"),
+            &format!("15 {at}"),
+            "15 clear exact motion.h:a::Pool::clear",
+            "15 reset exact motion.h:a::Handle::reset",
+            "15 size external",
+            "16 size external",
+            "17 find external",
+            "17 step exact motion.h:a::Walk::step",
+            &format!("18 {at}"),
+            "18 norm exact motion.h:a::Vec::norm",
+            "22 active exact user.cpp:Engine::active",
+            &format!("22 {at}"),
+            &format!("23 {at}"),
+            // `Walk` redefines it.
+            "23 draw ambiguous motion.cpp:Motion::draw",
+            "23 make exact motion.cpp:a::make",
+            &format!("24 {at}"),
+            &format!("25 {size}"),
+            "25 static_cast unresolved",
+            "25 step exact motion.h:a::Walk::step",
+            &format!("26 {at}"),
+            "26 blend exact motion.h:a::Motion::blend",
+            "27 at external",
+            "28 at external",
+            "28 at external",
+            "29 Motion::load exact motion.h:a::Motion::load",
+            "29 a::Motion::load exact motion.h:a::Motion::load",
+            &format!("29 {at}"),
+            &format!("29 {size}"),
+            "30 step exact motion.h:a::Walk::step",
+            &format!("31 {at}"),
+            "32 at external",
+            "32 size external",
+            &format!("33 {at}"),
+            "33 size external",
+            "34 at ambiguous motion.cpp:Motion::at",
+            "34 unknown unresolved",
+            "35 size external",
+        ];
+        assert_eq!(links, expected);
+    }
+
+    #[test]
+    fn cpp_methods_belong_to_their_own_class() {
+        let links = links_of_last(
+            "cpp-classes",
+            "cpp",
+            &[
+                ("motion.h", CPP_MOTION),
+                ("motion.cpp", CPP_MOTION_CPP),
+                (
+                    "other.cpp",
+                    "#include \"motion.h\"
+namespace c {
+class Motion { public: void at(int i); void size(); };
+void Motion::at(int i) { size(); }
+void go(Motion& m, a::Motion& n) { m.at(1); n.at(1); n.size(); }
+struct Outer { struct Inner { void at(); }; Inner inner; Motion m; void f(); };
+void Outer::f() { inner.at(); m.at(1); f(); this->f(); this->m.size(); on_end(); }
+struct Button : Outer { std::function<void()> on_click; void f() { on_click(); Outer::f(); at(); inner.at(); } };
+struct Leaf : ext::Node { void f() { at(1); this->at(1); } };
+}
+template <typename T> struct Box { T value; T& get(); void f() { value.at(1); get().at(1); } };
+template <typename T> void visit(T& x) { x.at(1); }
+void boxes(Box<c::Motion> b, Box<int> n, Missing::Motion m) { b.value.at(1); b.get().at(1); n.get().at(1); m.at(1); }
+",
+                ),
+            ],
+        );
+        assert_eq!(
+            links,
+            [
+                "4 size exact other.cpp:c::Motion::size",
+                "5 at exact other.cpp:c::Motion::at",
+                "5 at exact motion.cpp:Motion::at",
+                "5 size exact motion.cpp:Motion::size",
+                "7 at exact other.cpp:c::Outer::Inner::at",
+                "7 at exact other.cpp:c::Motion::at",
+                "7 c::Outer::f exact other.cpp:c::Outer::f",
+                "7 f exact other.cpp:c::Outer::f",
+                "7 on_end unresolved",
+                "7 size exact other.cpp:c::Motion::size",
+                "8 Outer::f exact other.cpp:c::Outer::f",
+                "8 at ambiguous other.cpp:c::Motion::at",
+                "8 at exact other.cpp:c::Outer::Inner::at",
+                "8 on_click unresolved",
+                // It may come from `ext::Node`, or be a function of its namespace.
+                "9 at ambiguous other.cpp:c::Motion::at",
+                "9 c::Leaf::at external",
+                "11 at ambiguous other.cpp:c::Motion::at",
+                "11 at ambiguous other.cpp:c::Motion::at",
+                "11 get exact other.cpp:Box::get",
+                "12 at ambiguous other.cpp:c::Motion::at",
+                "13 at exact other.cpp:c::Motion::at",
+                "13 at exact other.cpp:c::Motion::at",
+                "13 at external",
+                "13 at external",
+                "13 get exact other.cpp:Box::get",
+                "13 get exact other.cpp:Box::get",
+            ]
+        );
+    }
+
+    #[test]
+    fn cpp_calls_do_not_reach_what_another_source_file_keeps() {
+        let private = "#include \"motion.h\"
+#define twice(x) ((x) * 2)
+static a::Motion helper() { return a::Motion(); }
+namespace { a::Motion quiet() { return a::Motion(); } }
+struct Local { void at(int); void only(); };
+a::Motion open_one() { return helper(); }
+";
+        let calls = "void uses(Local& l) {
+  helper().size();
+  quiet().size();
+  l.only();
+  twice(3);
+  open_one().size();
+}
+";
+        let user = format!("#include \"motion.h\"\n{calls}");
+        let mut repo = Repo::new(
+            "cpp-private",
+            "cpp",
+            &[
+                (
+                    "motion.h",
+                    "namespace a { struct Motion { int size() { return 1; } }; }\n",
+                ),
+                ("private.cpp", private),
+                ("user.cpp", &user),
+            ],
+        );
+        assert_eq!(
+            repo.links("user.cpp"),
+            [
+                "3 helper ambiguous private.cpp:helper",
+                "3 size ambiguous motion.h:a::Motion::size",
+                "4 quiet ambiguous private.cpp:quiet",
+                "4 size ambiguous motion.h:a::Motion::size",
+                "5 only ambiguous private.cpp:Local::only",
+                "6 twice ambiguous private.cpp:twice",
+                "7 open_one exact private.cpp:open_one",
+                "7 size exact motion.h:a::Motion::size",
+            ]
+        );
+        repo.write("user.cpp", &format!("#include \"private.cpp\"\n{calls}"));
+        let links = repo.links("user.cpp");
+        assert!(links.iter().all(|l| l.contains(" exact ")), "{links:?}");
+        repo.check_against_new_index("user.cpp");
+    }
+
+    #[test]
+    fn cpp_templates_and_hidden_implementations_are_followed() {
+        let links = links_of_last(
+            "cpp-templates",
+            "cpp",
+            &[
+                (
+                    "a.h",
+                    "namespace a { struct Motion { void at(int); }; struct Walk { void at(int); }; }
+struct Pimpl { void at(int); struct Impl; std::unique_ptr<Impl> impl; };
+",
+                ),
+                (
+                    "a.cpp",
+                    "#include \"a.h\"
+struct Pimpl::Impl { a::Motion m; void at(int); };
+void Pimpl::at(int i) { impl->at(i); impl->m.at(1); }
+template <typename T> struct Trait { using type = T; };
+template <typename T> struct Same { using type = T; T value; };
+template <typename T> struct Trait<T*> { using type = a::Motion; };
+template <typename T> typename Trait<T>::type give(T t);
+template <typename T> typename Same<T>::type same(T t);
+void go() {
+  give<a::Walk>(1).at(1);
+  same<a::Walk>(1).at(1);
+  Same<a::Motion> s; s.value.at(1);
+}
+",
+                ),
+            ],
+        );
+        assert_eq!(
+            links,
+            [
+                "3 at exact a.cpp:Pimpl::Impl::at",
+                "3 at exact a.h:a::Motion::at",
+                "10 at ambiguous a.cpp:Pimpl::at",
+                "10 give exact a.cpp:give",
+                "11 at exact a.h:a::Walk::at",
+                "11 same exact a.cpp:same",
+                "12 at exact a.h:a::Motion::at",
+            ]
+        );
+    }
+
+    #[test]
+    fn cpp_functions_that_return_a_reference_are_indexed() {
+        let mut repo = Repo::new(
+            "cpp-reference",
+            "cpp",
+            &[(
+                "a.cpp",
+                "struct A { int& at(int i); };
+int& A::at(int i) { static int x; return x; }
+A& make() { static A a; return a; }
+A** twice();
+void f() {
+  make().at(1);
+  twice();
+}
+",
+            )],
+        );
+        assert_eq!(
+            repo.links("a.cpp"),
+            [
+                "6 at exact a.cpp:A::at",
+                "6 make exact a.cpp:make",
+                "7 twice exact a.cpp:twice"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cpp_class_that_changes_relinks_the_calls_that_go_through_it() {
+        let user = "#include \"a.h\"
+void f(Base& b, Leaf& l, Pool& p) {
+  b.draw();
+  l.draw();
+  l.at();
+  p[0].at();
+  at(l);
+}
+";
+        let base = "struct Base { virtual void draw() {} void at() {} };\n";
+        let leaf = "struct Leaf : Base { void draw() override {} };\n";
+        let pool = "struct Pool { Leaf& operator[](int i); };\n";
+        let mut repo = Repo::new(
+            "cpp-changes",
+            "cpp",
+            &[
+                ("a.h", base),
+                ("b.h", leaf),
+                ("c.h", pool),
+                ("d.h", "\n"),
+                ("e.h", "\n"),
+                ("user.cpp", user),
+            ],
+        );
+        let links = [
+            "3 draw ambiguous a.h:Base::draw",
+            "4 draw exact b.h:Leaf::draw",
+            "5 at exact a.h:Base::at",
+            "6 at exact a.h:Base::at",
+            "7 at external",
+        ];
+        assert_eq!(repo.links("user.cpp"), links);
+        for (path, before, after, line, link) in [
+            // `Leaf` no longer redefines the methods of `Base`.
+            (
+                "b.h",
+                leaf,
+                "struct Leaf : Other { void draw() override {} };\n",
+                0,
+                "3 draw exact a.h:Base::draw",
+            ),
+            (
+                "c.h",
+                pool,
+                "struct Pool { ext::Leaf& operator[](int i); };\n",
+                3,
+                "6 at external",
+            ),
+            (
+                "d.h",
+                "\n",
+                "struct Thing { friend void at(Leaf& l) {} };\n",
+                4,
+                "7 at exact d.h:Thing::at",
+            ),
+            (
+                "a.h",
+                base,
+                "struct Base { void draw() {} void at() {} };\n",
+                0,
+                "3 draw exact a.h:Base::draw",
+            ),
+        ] {
+            repo.write(path, after);
+            assert_eq!(repo.links("user.cpp")[line], link, "{path}");
+            repo.check_against_new_index("user.cpp");
+            repo.write(path, before);
+            assert_eq!(repo.links("user.cpp"), links, "{path}");
+        }
+    }
+
+    #[test]
+    fn cpp_types_that_go_round_in_circles_end() {
+        let count = 40;
+        let mut text =
+            String::from("template <typename A, typename B> struct Pair { A a; B b; };\n");
+        for i in 0..count {
+            let next = (i + 1) % count;
+            text += &format!(
+                "using L{i} = L{next};\nusing T{} = Pair<T{i}, T{i}>;\n\
+                 struct C{i} : C{next}, Pair<C{next}, C{next}> {{ C{next}& go(); C{next}* operator->(); }};\n\
+                 namespace n{i} {{ using namespace n{next}; }}\n\
+                 void f{i}(L{i} l, T{count} t, C{i} c) {{ l.at(); t.a.b.a.at(); c.at(); c->go().go()->at(); missing(); }}\n",
+                i + 1
+            );
+        }
+        text += "struct Lone { void at(); };\n";
+        let start = std::time::Instant::now();
+        let mut repo = Repo::new("cpp-loops", "cpp", &[("a.cpp", &text)]);
+        repo.check_against_new_index("a.cpp");
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
 }

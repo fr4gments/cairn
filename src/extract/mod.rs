@@ -1,4 +1,5 @@
 pub mod cpp;
+pub(crate) mod cpp_scope;
 pub mod glsl;
 pub mod js;
 pub mod python;

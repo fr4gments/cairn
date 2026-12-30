@@ -1,13 +1,13 @@
 //! Rust: modules, `use`, standard containers and traits.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
 use std::rc::Rc;
 
 use anyhow::Result;
 use rusqlite::params;
 
+use super::trail::Trail;
 use super::{Link, Receivers, guess};
 use crate::db::parent_dir;
 use crate::extract::receiver::join;
@@ -19,8 +19,6 @@ use crate::python_modules::is_inside;
 const ALIAS_PARAM: &str = "$";
 /// Prefix of the type of an import that other modules do not see.
 const PRIVATE: char = '-';
-/// Declarations followed to find one type.
-const MAX_DEPTH: usize = 128;
 /// `Deref` followed to find one method.
 const MAX_DEREFS: usize = 4;
 
@@ -44,11 +42,7 @@ pub(super) struct Memory {
     open_traits: RefCell<HashMap<String, bool>>,
     /// By name of the method.
     traits: RefCell<HashMap<String, Rc<Vec<TraitMethod>>>>,
-    /// Declarations being followed, to stop at the ones that lead to themselves.
-    active: RefCell<Vec<(i64, String)>>,
-    /// Lowest position in `active` that cut an answer short: this answer only holds for the
-    /// question asked there.
-    cut: Cell<Option<usize>>,
+    trail: Trail,
 }
 
 /// What is looked for behind a name.
@@ -60,47 +54,6 @@ enum Look {
     /// Same, for the path of a `use module::*`. Only what a module names itself is considered:
     /// following the other `use other::*` to understand this one could go on for ever.
     Glob,
-}
-
-impl Memory {
-    fn is_active(&self, file: i64, name: &str) -> bool {
-        let active = self.active.borrow();
-        let found = active.iter().position(|(f, n)| *f == file && n == name);
-        let found = found.or((active.len() >= MAX_DEPTH).then_some(0));
-        if let Some(at) = found {
-            self.cut
-                .set(Some(self.cut.get().map_or(at, |cut| cut.min(at))));
-        }
-        found.is_some()
-    }
-
-    fn is_followed(&self, name: &str) -> bool {
-        self.active
-            .borrow()
-            .iter()
-            .any(|(_, active)| active == name)
-    }
-
-    /// Keeps the answer of `find`, unless it depends on the way that led here.
-    fn remember<K: Eq + Hash, V: Clone>(
-        &self,
-        answers: &RefCell<HashMap<K, V>>,
-        key: K,
-        find: impl FnOnce() -> Result<V>,
-    ) -> Result<V> {
-        let before = self.cut.take();
-        let answer = find()?;
-        let depth = self.active.borrow().len();
-        let cut = self.cut.get().filter(|cut| *cut < depth);
-        if cut.is_none() {
-            answers.borrow_mut().insert(key, answer.clone());
-        }
-        self.cut.set(match (before, cut) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        });
-        Ok(answer)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -517,6 +470,7 @@ impl Receivers<'_> {
             return Ok(ty.clone());
         }
         self.rust
+            .trail
             .remember(&self.rust.known, key, || self.rust_follow(home, expr, None))
     }
 
@@ -615,17 +569,17 @@ impl Receivers<'_> {
                 },
             });
         }
-        if self.rust.is_active(file, name) {
+        if self.rust.trail.is_active(file, name) {
             return Ok(unknown());
         }
-        self.rust.active.borrow_mut().push((file, name.to_string()));
+        self.rust.trail.enter(file, name);
         let ty = ty.trim_start_matches(PRIVATE);
         let found = match (look, arg) {
             (Look::Glob, _) => self.rust_eval(file, &format!("{ty}::*")),
             (_, Some(_)) => self.rust_follow(file, ty, arg),
             _ => self.rust_eval(file, ty),
         };
-        self.rust.active.borrow_mut().pop();
+        self.rust.trail.leave();
         found
     }
 
@@ -651,9 +605,10 @@ impl Receivers<'_> {
                 let known = self.rust.owners.borrow().get(&key).cloned();
                 match known {
                     // An import that is being followed does not declare the name it looks for.
-                    Some(owner) if !self.rust.is_followed(base) => owner,
+                    Some(owner) if !self.rust.trail.is_followed(base) => owner,
                     _ => self
                         .rust
+                        .trail
                         .remember(&self.rust.owners, key, || self.rust_owner(file, base, more))?,
                 }
             }
@@ -683,7 +638,7 @@ impl Receivers<'_> {
                 return Ok(module(child));
             }
             if let Some(ty) = self.type_of(file, name)?
-                && !self.rust.is_active(file, name)
+                && !self.rust.trail.is_active(file, name)
             {
                 return self.rust_declared(file, name, &ty, look, arg);
             }
@@ -811,7 +766,8 @@ impl Receivers<'_> {
         }
         if let Some(ty) = self.type_of(file, name)? {
             // `use other::Kind;` leading back here is not what declares `Kind`.
-            if (sees_private || !ty.starts_with(PRIVATE)) && !self.rust.is_active(file, name) {
+            if (sees_private || !ty.starts_with(PRIVATE)) && !self.rust.trail.is_active(file, name)
+            {
                 return Ok(true);
             }
         }

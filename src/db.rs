@@ -11,10 +11,12 @@ use crate::model::{
 };
 use crate::python_modules::{PythonModules, is_inside};
 use crate::packages::Package;
-use crate::receivers::{Link, Receivers, extend_changed_names, load_packages, names_in};
+use crate::receivers::{
+    Link, Receivers, declaration_marks, extend_changed_names, load_packages, names_in,
+};
 
-const SCHEMA_VERSION: &str = "12";
-const SCHEMA_VERSION_NUM: u32 = 12;
+const SCHEMA_VERSION: &str = "13";
+const SCHEMA_VERSION_NUM: u32 = 13;
 
 /// Incoming edges of a symbol. The unary `+` keeps SQLite off the low-selectivity `kind` and
 /// `dst_symbol_id IS NULL` indexes: without it, each lookup reads most of the edges table
@@ -337,7 +339,7 @@ impl Database {
                 tx.execute_batch("ALTER TABLE edges ADD COLUMN receiver TEXT;")?;
             }
             tx.execute_batch(TYPES_SQL)?;
-            for (since, language) in [(10, "python"), (11, "zig"), (12, "rust")] {
+            for (since, language) in [(10, "python"), (11, "zig"), (12, "rust"), (13, "cpp")] {
                 if from < since {
                     tx.execute("UPDATE files SET mtime_ns = -1 WHERE language = ?1", [language])?;
                 }
@@ -1784,7 +1786,8 @@ fn insert_qname_and_suffixes(set: &mut HashSet<String>, qname: &str) {
     }
 }
 
-/// Last names of the declarations of a file that `new` adds, removes, or gives another type.
+/// Last names of the declarations of a file that `new` adds, removes, or gives another type, with
+/// the marks of `declaration_marks`.
 fn changed_declarations(
     tx: &Transaction<'_>,
     path: &str,
@@ -1810,12 +1813,27 @@ fn changed_declarations(
     for declaration in &new.types {
         *count.entry(declaration.clone()).or_default() += 1;
     }
-    Ok(count
-        .iter()
-        .filter(|(_, n)| **n != 0)
-        // `*` for the `use module::*` of the file.
-        .map(|((name, _), _)| names_in(name).last().unwrap_or("*").to_string())
-        .collect())
+    let mut changed = HashSet::new();
+    let mut inside = tx.prepare(
+        "SELECT DISTINCT s.name FROM symbols s JOIN files f ON f.id = s.file_id
+         WHERE s.qualified_name >= ?1 AND s.qualified_name < ?2 AND f.language = 'cpp'",
+    )?;
+    for ((name, kind), _) in count.iter().filter(|(_, n)| **n != 0) {
+        changed.extend(declaration_marks(name).map(str::to_string));
+        match kind.trim_end_matches(['0', '1']) {
+            // `namespace a::b` also makes a namespace of `a`.
+            "mod" => changed.extend(names_in(name).map(str::to_string)),
+            // C++: whether `Motion::at` is a method depends on what `Motion` is.
+            "class" | "struct" => {
+                let range = params![format!("{name}::"), format!("{name}:;")];
+                for name in inside.query_map(range, |r| r.get(0))? {
+                    changed.insert(name?);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(changed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1868,25 +1886,34 @@ fn resolve_edges_incremental_in_tx(
             ins.execute(params![id])?;
         }
         let mut stmt = tx.prepare(
-            "SELECT id, receiver, dst_name FROM edges
-             WHERE receiver IS NOT NULL AND receiver != '?' AND ?1 ORDER BY receiver, dst_name",
+            "SELECT e.id, e.receiver, e.dst_name, f.language = 'cpp'
+             FROM edges e JOIN files f ON f.id = e.src_file_id
+             WHERE e.receiver IS NOT NULL AND e.receiver != '?' AND ?1
+             ORDER BY e.receiver, e.dst_name",
         )?;
+        let had_class_changes = changed_names.contains("^");
         let may_change = had_layout_changes || had_module_changes || !changed_names.is_empty();
         let mut rows = stmt.query(params![may_change])?;
-        let mut last: Option<(String, String, bool)> = None;
+        let mut last: Option<(String, String, bool, bool)> = None;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             let receiver = row.get_ref(1)?.as_str()?;
             let dst_name = row.get_ref(2)?.as_str()?;
+            let is_cpp: bool = row.get(3)?;
             let is_dirty = match &last {
-                Some((r, d, is_dirty)) if r == receiver && d == dst_name => *is_dirty,
+                Some((r, d, cpp, is_dirty))
+                    if r == receiver && d == dst_name && *cpp == is_cpp =>
+                {
+                    *is_dirty
+                }
                 _ => {
                     let is_dirty = had_layout_changes
+                        || is_cpp && had_class_changes
                         || had_module_changes && !receiver.starts_with('@')
                         || names_in(receiver)
                             .chain(names_in(dst_name))
                             .any(|n| changed_names.contains(n));
-                    last = Some((receiver.to_string(), dst_name.to_string(), is_dirty));
+                    last = Some((receiver.to_string(), dst_name.to_string(), is_cpp, is_dirty));
                     is_dirty
                 }
             };
@@ -2299,7 +2326,7 @@ pub(crate) fn parent_dir(path: &str) -> &str {
     }
 }
 
-fn top_dir(path: &str) -> &str {
+pub(crate) fn top_dir(path: &str) -> &str {
     match path.split_once('/') {
         Some((dir, _)) => dir,
         None => "",
@@ -4847,6 +4874,49 @@ mod tests {
         crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
         let links: Vec<_> = call_links(&db).into_iter().map(|l| (l.1, l.3)).collect();
         assert_eq!(links, [(4, "exact".to_string()), (5, "external".to_string())]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrating_v12_to_v13_relinks_cpp_calls_on_next_scan() {
+        let dir = std::env::temp_dir().join(format!("cairn-mig-v12-v13-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("a.cpp"),
+            "struct Motion { void at() {} };\n\
+             void go(Motion& m, std::string& s) {\n    m.at();\n    s.at();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("a.rs"), "fn keep() {}\n").unwrap();
+        let db_path = dir.join("v12.db");
+        let rust_mtime = {
+            let mut db = Database::open(&db_path).unwrap();
+            crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
+            // What v12 stored: links made from the name alone.
+            db.conn
+                .execute_batch(
+                    "DELETE FROM types;
+                     UPDATE edges SET confidence = 'exact', receiver = NULL,
+                         dst_symbol_id = (SELECT id FROM symbols WHERE qualified_name = 'Motion::at')
+                     WHERE dst_name = 'at';
+                     UPDATE meta SET value = '12' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+            db.get_all_files().unwrap()["a.rs"].mtime_ns
+        };
+
+        let mut db = Database::open(&db_path).unwrap();
+        assert!(schema_is_current(&db.conn).unwrap());
+        let files = db.get_all_files().unwrap();
+        assert_eq!(files["a.cpp"].mtime_ns, -1);
+        assert_eq!(files["a.rs"].mtime_ns, rust_mtime);
+
+        crate::scanner::scan_repo(&repo, &mut db, false).unwrap();
+        let links: Vec<_> = call_links(&db).into_iter().map(|l| (l.1, l.3)).collect();
+        assert_eq!(links, [(3, "exact".to_string()), (4, "external".to_string())]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
