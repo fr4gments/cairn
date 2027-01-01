@@ -34,10 +34,11 @@ One Rust binary that indexes your repository into SQLite and gives short answers
    cairn explore "parse config"   # search + source + callers, in one answer
    ```
 
-3. **Connect your agent** (optional). This prints the JSON to paste into your MCP client:
+3. **Connect your agent** (optional). Print a global multi-repo config (works across all projects via MCP `roots/list` or per-call `repo`), or pin a single repository:
 
    ```bash
-   cairn mcp-config
+   cairn mcp-config --global      # one global MCP server for all repositories
+   cairn mcp-config               # or pin to the current repository only
    ```
 
    Then add the [prompt snippet](#prompt-snippet-for-ai-agents-agentsmd--claudemd) to your agent's instructions, so it asks `cairn` before opening large files.
@@ -307,7 +308,7 @@ Before executing a query, `cairn` compares each file's `(mtime, size)` against i
 - `--no-refresh` — skip the automatic check for a query.
 
 ### Global flags
-- `--repo <PATH>` — repository root (default: `.`)
+- `--repo <PATH>` — repository root (default: `.` for CLI commands; omit with `mcp` for multi-repo mode)
 - `--db <PATH>` — custom SQLite path (default: `$XDG_CACHE_HOME/cairn/<hash>.db`)
 - `--no-refresh` — skip incremental refresh before queries
 
@@ -315,14 +316,38 @@ Before executing a query, `cairn` compares each file's `(mtime, size)` against i
 
 Run `cairn` as a stdio MCP server exposing 12 tools (`cairn_map`, `cairn_outline`, `cairn_find`, `cairn_show`, `cairn_callers`, `cairn_callees`, `cairn_impact`, `cairn_diff_impact`, `cairn_hotspots`, `cairn_explore`, `cairn_dead`, `cairn_trace`).
 
-Generate a ready-to-paste `mcpServers` JSON snippet for any repository (does not create or open the SQLite database):
+### Global multi-repo mode (recommended)
+
+Start `cairn mcp` **without `--repo`** so one global MCP entry works across every project on your machine:
+- Automatically tracks the client's active workspace via MCP **`roots/list`** and `notifications/roots/list_changed` (falling back to the process working directory when it is a project folder).
+- Every MCP tool accepts an optional **`repo`** parameter (absolute path) to target any repository on demand, backed by a bounded LRU cache of SQLite connections.
+- Refuses to index broad/system directories (`/`, `$HOME`, `/etc`, `/proc`, `/tmp` itself, etc.) so a global server launched from `$HOME` never scans your home directory.
+
+Generate a ready-to-paste global `mcpServers` JSON snippet (does not create or open any database):
+
+```bash
+cairn mcp-config --global
+```
+
+```json
+{
+  "mcpServers": {
+    "cairn": {
+      "command": "/home/you/.local/bin/cairn",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Pinned single-repository mode
+
+Pass `--repo` (or omit `--global` in `mcp-config`) to lock the MCP server to one repository — tool calls attempting to switch to another `repo` are rejected:
 
 ```bash
 cairn --repo /path/to/your/repo mcp-config
 cairn --repo /path/to/your/repo mcp-config --name cairn-myproject --bin /path/to/cairn
 ```
-
-Example output:
 
 ```json
 {

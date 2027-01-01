@@ -4,9 +4,10 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 pub struct McpConfigOptions<'a> {
-    pub repo: &'a Path,
+    pub repo: Option<&'a Path>,
     pub db: Option<&'a Path>,
     pub no_refresh: bool,
+    pub global: bool,
     pub server_name: &'a str,
     pub bin_override: Option<&'a str>,
 }
@@ -24,19 +25,12 @@ pub fn render_mcp_config(opts: &McpConfigOptions<'_>) -> Result<String> {
         bail!("MCP server name must not contain control or bidi format characters");
     }
 
-    if opts.repo.as_os_str().is_empty() || !opts.repo.is_dir() {
-        bail!(
-            "Repository path does not exist or is not a directory: {}",
-            opts.repo.display()
-        );
+    if opts.global && opts.db.is_some() {
+        bail!("--global cannot be combined with --db");
     }
-    let canonical_repo = opts.repo.canonicalize().with_context(|| {
-        format!(
-            "Failed to canonicalize repository path: {}",
-            opts.repo.display()
-        )
-    })?;
-    let abs_repo = clean_canonical_utf8(&canonical_repo, "Repository")?;
+    if opts.global && opts.repo.is_some() {
+        bail!("--global cannot be combined with --repo");
+    }
 
     let command = match opts.bin_override {
         Some(raw) => {
@@ -54,11 +48,27 @@ pub fn render_mcp_config(opts: &McpConfigOptions<'_>) -> Result<String> {
         },
     };
 
-    let mut args = vec![Value::String("--repo".to_string()), Value::String(abs_repo)];
-    if let Some(db_path) = opts.db {
-        let abs_db = resolve_db_path(db_path)?;
-        args.push(Value::String("--db".to_string()));
-        args.push(Value::String(abs_db));
+    let mut args = Vec::new();
+    if !opts.global {
+        let repo = opts.repo.unwrap_or_else(|| Path::new("."));
+        if repo.as_os_str().is_empty() || !repo.is_dir() {
+            bail!(
+                "Repository path does not exist or is not a directory: {}",
+                repo.display()
+            );
+        }
+        let canonical_repo = repo.canonicalize().with_context(|| {
+            format!("Failed to canonicalize repository path: {}", repo.display())
+        })?;
+        let abs_repo = clean_canonical_utf8(&canonical_repo, "Repository")?;
+        args.push(Value::String("--repo".to_string()));
+        args.push(Value::String(abs_repo));
+
+        if let Some(db_path) = opts.db {
+            let abs_db = resolve_db_path(db_path)?;
+            args.push(Value::String("--db".to_string()));
+            args.push(Value::String(abs_db));
+        }
     }
     if opts.no_refresh {
         args.push(Value::String("--no-refresh".to_string()));
@@ -269,9 +279,10 @@ mod tests {
 
     fn base_opts<'a>(repo: &'a Path) -> McpConfigOptions<'a> {
         McpConfigOptions {
-            repo,
+            repo: Some(repo),
             db: None,
             no_refresh: false,
+            global: false,
             server_name: "cairn",
             bin_override: None,
         }
@@ -300,9 +311,10 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
 
         let opts = McpConfigOptions {
-            repo: &repo,
+            repo: Some(&repo),
             db: None,
             no_refresh: false,
+            global: false,
             server_name: "cairn",
             bin_override: Some(r#"C:\Program Files\cairn "bin"\cairn.exe"#),
         };
@@ -336,9 +348,10 @@ mod tests {
         .unwrap();
 
         let opts = McpConfigOptions {
-            repo: dir.path(),
+            repo: Some(dir.path()),
             db: Some(rel_db),
             no_refresh: false,
+            global: false,
             server_name: "cairn",
             bin_override: None,
         };
@@ -549,5 +562,52 @@ mod tests {
         let opts = base_opts(&bad_repo);
         let err = render_mcp_config(&opts).unwrap_err();
         assert!(err.to_string().contains("UTF-8"), "got: {err}");
+    }
+
+    #[test]
+    fn global_config_omits_repo_and_rejects_repo_or_db() {
+        let dir = TestDir::new("global");
+        let opts = McpConfigOptions {
+            repo: None,
+            db: None,
+            no_refresh: false,
+            global: true,
+            server_name: "cairn",
+            bin_override: Some("/usr/local/bin/cairn"),
+        };
+        let rendered = render_mcp_config(&opts).unwrap();
+        let parsed: Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["cairn"]["command"].as_str().unwrap(),
+            "/usr/local/bin/cairn"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["cairn"]["args"].as_array().unwrap(),
+            &[json!("mcp")]
+        );
+
+        let no_ref = McpConfigOptions {
+            no_refresh: true,
+            ..opts
+        };
+        let rendered2 = render_mcp_config(&no_ref).unwrap();
+        let parsed2: Value = serde_json::from_str(&rendered2).unwrap();
+        assert_eq!(
+            parsed2["mcpServers"]["cairn"]["args"].as_array().unwrap(),
+            &[json!("--no-refresh"), json!("mcp")]
+        );
+
+        let with_repo = McpConfigOptions {
+            repo: Some(dir.path()),
+            ..opts
+        };
+        assert!(render_mcp_config(&with_repo).is_err());
+
+        let db_file = dir.path().join("x.db");
+        let with_db = McpConfigOptions {
+            db: Some(&db_file),
+            ..opts
+        };
+        assert!(render_mcp_config(&with_db).is_err());
     }
 }

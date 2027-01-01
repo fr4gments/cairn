@@ -15,9 +15,9 @@ use cairn::trace::TraceOptions;
 #[derive(Parser)]
 #[command(name = "cairn", version, about = "Lightweight SQLite code-graph and symbol index")]
 struct Cli {
-    /// Repository root directory
-    #[arg(long, global = true, default_value = ".")]
-    repo: PathBuf,
+    /// Repository root directory (defaults to '.' for CLI commands; omit with `mcp` for multi-repo mode)
+    #[arg(long, global = true)]
+    repo: Option<PathBuf>,
 
     /// Path to SQLite index DB (defaults to $XDG_CACHE_HOME/cairn/<hash>.db)
     #[arg(long, global = true)]
@@ -153,9 +153,9 @@ enum Command {
         #[arg(long)]
         exact: bool,
     },
-    /// Run MCP JSON-RPC 2.0 server over stdio
+    /// Run MCP JSON-RPC 2.0 server over stdio (multi-repo by default when --repo/--db are omitted)
     Mcp,
-    /// Print ready-to-paste mcpServers JSON config for this repository (does not create/open DB)
+    /// Print ready-to-paste mcpServers JSON config (does not create/open DB)
     McpConfig {
         /// Server key name inside mcpServers JSON
         #[arg(long, default_value = "cairn")]
@@ -163,29 +163,42 @@ enum Command {
         /// Override cairn executable command/path in generated JSON
         #[arg(long)]
         bin: Option<String>,
+        /// Generate a global multi-repo config (`args: ["mcp"]`) without pinning --repo
+        #[arg(long)]
+        global: bool,
     },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Command::McpConfig { ref name, ref bin } = cli.command {
+    if let Command::McpConfig {
+        ref name,
+        ref bin,
+        global,
+    } = cli.command
+    {
         let opts = McpConfigOptions {
-            repo: &cli.repo,
+            repo: cli.repo.as_deref(),
             db: cli.db.as_deref(),
             no_refresh: cli.no_refresh,
+            global,
             server_name: name,
             bin_override: bin.as_deref(),
         };
         println!("{}", render_mcp_config(&opts)?);
         return Ok(());
     }
-    if !cli.repo.is_dir() {
+    if matches!(cli.command, Command::Mcp) && cli.repo.is_none() && cli.db.is_none() {
+        return mcp::run_mcp_server_multi_repo(!cli.no_refresh);
+    }
+    let repo_arg = cli.repo.unwrap_or_else(|| PathBuf::from("."));
+    if !repo_arg.is_dir() {
         bail!(
             "repository path does not exist or is not a directory: {}",
-            cli.repo.display()
+            repo_arg.display()
         );
     }
-    let repo_root = cli.repo.canonicalize()?;
+    let repo_root = repo_arg.canonicalize()?;
     let db_path = match cli.db {
         Some(p) => p,
         None => default_db_path(&repo_root)?,

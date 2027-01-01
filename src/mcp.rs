@@ -1,16 +1,35 @@
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::db::Database;
+use crate::db::{Database, default_db_path};
 use crate::git::DiffScope;
+use crate::mcp_config::clean_verbatim_prefix;
 use crate::model::{HotspotSort, Language, SymbolKind};
 use crate::query;
 use crate::scanner;
 
+/// Maximum number of simultaneously open SQLite connections cached in multi-repo mode.
+const MAX_CACHED_DBS: usize = 8;
+/// Maximum number of workspace roots retained from an MCP client's `roots/list` response.
+const MAX_MCP_ROOTS: usize = 64;
+/// Maximum length accepted for a `file://` URI or `repo` argument.
+const MAX_REPO_ARG_LEN: usize = 4096;
+
 pub fn run_mcp_server(repo_root: &Path, db: &mut Database, auto_refresh: bool) -> Result<()> {
+    let mut server = McpServer::new_pinned(repo_root, db, auto_refresh);
+    run_stdio_loop(&mut server)
+}
+
+pub fn run_mcp_server_multi_repo(auto_refresh: bool) -> Result<()> {
+    let mut server = McpServer::new_multi_repo(auto_refresh);
+    run_stdio_loop(&mut server)
+}
+
+fn run_stdio_loop(server: &mut McpServer<'_>) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
@@ -29,130 +48,735 @@ pub fn run_mcp_server(repo_root: &Path, db: &mut Database, auto_refresh: bool) -
         if n == 0 {
             break;
         }
-        if let Some(resp) = handle_json_rpc_bytes(&buf, repo_root, db, auto_refresh) {
-            writeln!(out, "{resp}")?;
+        let responses = server.handle_bytes(&buf);
+        if !responses.is_empty() {
+            for resp in responses {
+                writeln!(out, "{resp}")?;
+            }
             out.flush()?;
         }
     }
     Ok(())
 }
 
+/// Single-shot JSON-RPC handler pinned to one `(repo_root, db)`.
 pub fn handle_json_rpc_bytes(
     raw: &[u8],
     repo_root: &Path,
     db: &mut Database,
     auto_refresh: bool,
 ) -> Option<String> {
-    let line = match std::str::from_utf8(raw) {
-        Ok(s) => s,
-        Err(err) => {
-            return Some(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("invalid UTF-8: {err}") }
-                })
-                .to_string(),
-            );
-        }
-    };
-    if line.trim().is_empty() {
-        return None;
-    }
-    handle_json_rpc_line(line, repo_root, db, auto_refresh)
+    let mut server = McpServer::new_pinned(repo_root, db, auto_refresh);
+    server.handle_bytes(raw).into_iter().next()
 }
 
+/// Single-shot JSON-RPC line handler pinned to one `(repo_root, db)`.
 pub fn handle_json_rpc_line(
     line: &str,
     repo_root: &Path,
     db: &mut Database,
     auto_refresh: bool,
 ) -> Option<String> {
-    let req: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(err) => {
-            return Some(
+    let mut server = McpServer::new_pinned(repo_root, db, auto_refresh);
+    server.handle_line(line).into_iter().next()
+}
+
+struct DbPool {
+    entries: HashMap<PathBuf, (u64, Database)>,
+    tick: u64,
+    #[cfg(test)]
+    cache_dir_override: Option<PathBuf>,
+}
+
+impl DbPool {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            #[cfg(test)]
+            cache_dir_override: None,
+        }
+    }
+
+    fn db_path_for(&self, canonical_repo: &Path) -> Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(dir) = &self.cache_dir_override {
+            let mut h1: u64 = 0xcbf29ce484222325;
+            let mut h2: u64 = 0x84222325cbf29ce4;
+            for b in canonical_repo.as_os_str().as_encoded_bytes() {
+                h1 ^= u64::from(*b);
+                h1 = h1.wrapping_mul(0x100000001b3);
+                h2 = h2.wrapping_mul(0x100000001b3);
+                h2 ^= u64::from(*b);
+            }
+            return Ok(dir.join(format!("{h1:016x}{h2:016x}.db")));
+        }
+        default_db_path(canonical_repo)
+    }
+
+    fn get_or_open(&mut self, canonical_repo: &Path) -> Result<&mut Database> {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        if let Some((last_used, _)) = self.entries.get_mut(canonical_repo) {
+            *last_used = now;
+            return Ok(&mut self.entries.get_mut(canonical_repo).unwrap().1);
+        }
+
+        let db_path = self.db_path_for(canonical_repo)?;
+        let db = Database::open(&db_path)?;
+
+        if self.entries.len() >= MAX_CACHED_DBS
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+
+        let key = canonical_repo.to_path_buf();
+        self.entries.insert(key.clone(), (now, db));
+        Ok(&mut self.entries.get_mut(&key).unwrap().1)
+    }
+}
+
+enum ServerMode<'a> {
+    Pinned {
+        repo_root: PathBuf,
+        db: &'a mut Database,
+    },
+    MultiRepo {
+        pool: DbPool,
+        roots: Vec<PathBuf>,
+        /// True when the client replied to `roots/list` with >= 1 root, all of which were
+        /// refused or invalid (prevents silently falling back to an unrelated `cwd`).
+        reported_roots_all_invalid: bool,
+        client_supports_roots: bool,
+        next_roots_seq: u64,
+        applied_roots_seq: u64,
+        #[cfg(test)]
+        cwd_override: Option<PathBuf>,
+    },
+}
+
+pub struct McpServer<'a> {
+    mode: ServerMode<'a>,
+    auto_refresh: bool,
+}
+
+impl<'a> McpServer<'a> {
+    pub fn new_pinned(repo_root: &Path, db: &'a mut Database, auto_refresh: bool) -> Self {
+        let canonical = repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| repo_root.to_path_buf());
+        Self {
+            mode: ServerMode::Pinned {
+                repo_root: canonical,
+                db,
+            },
+            auto_refresh,
+        }
+    }
+
+    pub fn new_multi_repo(auto_refresh: bool) -> Self {
+        Self {
+            mode: ServerMode::MultiRepo {
+                pool: DbPool::new(),
+                roots: Vec::new(),
+                reported_roots_all_invalid: false,
+                client_supports_roots: false,
+                next_roots_seq: 0,
+                applied_roots_seq: 0,
+                #[cfg(test)]
+                cwd_override: None,
+            },
+            auto_refresh,
+        }
+    }
+
+    pub fn handle_bytes(&mut self, raw: &[u8]) -> Vec<String> {
+        let line = match std::str::from_utf8(raw) {
+            Ok(s) => s,
+            Err(err) => {
+                return vec![
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("invalid UTF-8: {err}") }
+                    })
+                    .to_string(),
+                ];
+            }
+        };
+        if line.trim().is_empty() {
+            return Vec::new();
+        }
+        self.handle_line(line)
+    }
+
+    pub fn handle_line(&mut self, line: &str) -> Vec<String> {
+        let req: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(err) => {
+                return vec![
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("parse error: {err}") }
+                    })
+                    .to_string(),
+                ];
+            }
+        };
+
+        if !req.is_object() {
+            return vec![
                 json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("parse error: {err}") }
+                    "error": { "code": -32600, "message": "invalid request: expected JSON object" }
                 })
                 .to_string(),
-            );
+            ];
         }
-    };
 
-    if !req.is_object() {
-        return Some(
-            json!({
+        // JSON-RPC 2.0 response from client (e.g. reply to our server-initiated `roots/list`).
+        if req.get("method").is_none()
+            && (req.get("result").is_some() || req.get("error").is_some())
+        {
+            self.handle_client_response(&req);
+            return Vec::new();
+        }
+
+        // Per JSON-RPC 2.0, messages without an `id` field are notifications
+        // and MUST NOT receive a response (though they may trigger server requests).
+        let Some(id) = req.get("id").cloned() else {
+            if let Some(method) = req.get("method").and_then(|v| v.as_str()) {
+                return self.handle_notification(method);
+            }
+            return Vec::new();
+        };
+
+        let Some(method) = req.get("method").and_then(|v| v.as_str()) else {
+            return vec![
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32600, "message": "invalid request: missing string 'method'" }
+                })
+                .to_string(),
+            ];
+        };
+        if method.starts_with("notifications/") {
+            return Vec::new();
+        }
+
+        let result = match method {
+            "initialize" => {
+                let params = req.get("params").unwrap_or(&Value::Null);
+                self.handle_initialize(params);
+                Ok(json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "cairn",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/call" => {
+                let params = req.get("params").cloned().unwrap_or(Value::Null);
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let raw_args = params.get("arguments").cloned().unwrap_or(Value::Null);
+
+                if !is_known_tool(name) {
+                    Err((-32602, format!("unknown tool: {name}")))
+                } else {
+                    let args_res = match raw_args {
+                        Value::Null => Ok(json!({})),
+                        Value::Object(_) => Ok(raw_args),
+                        _ => Err(anyhow::anyhow!("'arguments' must be a JSON object")),
+                    };
+                    match args_res.and_then(|args| self.call_tool(name, &args)) {
+                        Ok(text) => Ok(json!({
+                            "content": [{ "type": "text", "text": text }]
+                        })),
+                        Err(err) => Ok(json!({
+                            "content": [{ "type": "text", "text": err.to_string() }],
+                            "isError": true
+                        })),
+                    }
+                }
+            }
+            other => Err((-32601, format!("method not found: {other}"))),
+        };
+
+        let response = match result {
+            Ok(val) => json!({
                 "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": { "code": -32600, "message": "invalid request: expected JSON object" }
-            })
-            .to_string(),
-        );
+                "id": id,
+                "result": val
+            }),
+            Err((code, message)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message }
+            }),
+        };
+        vec![response.to_string()]
     }
 
-    // Per JSON-RPC 2.0, messages without an `id` field are notifications
-    // and MUST NOT receive a response.
-    let id = req.get("id")?.clone();
-    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    if method.starts_with("notifications/") {
+    fn handle_initialize(&mut self, params: &Value) {
+        let ServerMode::MultiRepo {
+            roots,
+            client_supports_roots,
+            ..
+        } = &mut self.mode
+        else {
+            return;
+        };
+
+        if let Some(caps) = params.get("capabilities").and_then(|v| v.as_object())
+            && caps.get("roots").is_some_and(|v| !v.is_null())
+        {
+            *client_supports_roots = true;
+        }
+
+        // Opportunistic fallback for clients passing `workspaceFolders` or `rootUri` in
+        // `initialize.params` without supporting `roots/list`.
+        if roots.is_empty() {
+            let mut uris: Vec<&str> = Vec::new();
+            if let Some(folders) = params.get("workspaceFolders").and_then(|v| v.as_array()) {
+                for f in folders.iter().take(MAX_MCP_ROOTS) {
+                    if let Some(uri) = f.get("uri").and_then(|v| v.as_str()) {
+                        uris.push(uri);
+                    }
+                }
+            }
+            if uris.is_empty()
+                && let Some(uri) = params.get("rootUri").and_then(|v| v.as_str())
+            {
+                uris.push(uri);
+            }
+            if !uris.is_empty() {
+                *roots = validate_root_uris(&uris);
+            }
+        }
+    }
+
+    fn handle_notification(&mut self, method: &str) -> Vec<String> {
+        let ServerMode::MultiRepo {
+            client_supports_roots,
+            next_roots_seq,
+            ..
+        } = &mut self.mode
+        else {
+            return Vec::new();
+        };
+
+        let should_request = match method {
+            "notifications/initialized" => *client_supports_roots,
+            "notifications/roots/list_changed" => true,
+            _ => false,
+        };
+        if !should_request {
+            return Vec::new();
+        }
+
+        *next_roots_seq = next_roots_seq.saturating_add(1);
+        let req_id = format!("cairn-roots-{}", *next_roots_seq);
+        vec![
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "roots/list",
+                "params": {}
+            })
+            .to_string(),
+        ]
+    }
+
+    fn handle_client_response(&mut self, resp: &Value) {
+        let ServerMode::MultiRepo {
+            roots,
+            reported_roots_all_invalid,
+            next_roots_seq,
+            applied_roots_seq,
+            ..
+        } = &mut self.mode
+        else {
+            return;
+        };
+
+        let Some(id_str) = resp.get("id").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let Some(seq_str) = id_str.strip_prefix("cairn-roots-") else {
+            return;
+        };
+        let Ok(seq) = seq_str.parse::<u64>() else {
+            return;
+        };
+        if seq <= *applied_roots_seq || seq > *next_roots_seq {
+            return;
+        }
+        *applied_roots_seq = seq;
+
+        // Preserve any previously known roots if the client returned an error.
+        if resp.get("error").is_some() {
+            return;
+        }
+
+        if let Some(arr) = resp
+            .get("result")
+            .and_then(|r| r.get("roots"))
+            .and_then(|v| v.as_array())
+        {
+            let uris: Vec<&str> = arr
+                .iter()
+                .take(MAX_MCP_ROOTS)
+                .filter_map(|item| item.get("uri").and_then(|v| v.as_str()))
+                .collect();
+            let valid = validate_root_uris(&uris);
+            *reported_roots_all_invalid = !arr.is_empty() && valid.is_empty();
+            *roots = valid;
+        }
+    }
+
+    fn call_tool(&mut self, name: &str, args: &Value) -> Result<String> {
+        let explicit_repo = parse_optional_repo_arg(args)?;
+        let auto_refresh = self.auto_refresh;
+
+        match &mut self.mode {
+            ServerMode::Pinned { repo_root, db } => {
+                if let Some(req_repo) = explicit_repo {
+                    let canon = validate_existing_dir(req_repo)?;
+                    if canon != *repo_root {
+                        bail!(
+                            "this cairn mcp server is pinned to '{}'; start 'cairn mcp' without --repo for multi-repo mode",
+                            format_repo_display(repo_root)
+                        );
+                    }
+                }
+                if auto_refresh {
+                    scanner::scan_repo(repo_root, db, false)?;
+                } else {
+                    db.check_schema()?;
+                }
+                dispatch_tool(name, args, repo_root, db)
+            }
+            ServerMode::MultiRepo {
+                pool,
+                roots,
+                reported_roots_all_invalid,
+                #[cfg(test)]
+                cwd_override,
+                ..
+            } => {
+                let target_repo = if let Some(req_repo) = explicit_repo {
+                    let canon = validate_existing_dir(req_repo)?;
+                    if is_refused_repo_root(&canon) {
+                        bail!(
+                            "refusing to index broad/system directory '{}'; pass a specific project repository path",
+                            format_repo_display(&canon)
+                        );
+                    }
+                    canon
+                } else if let Some(root) = first_live_valid_root(roots) {
+                    root
+                } else if *reported_roots_all_invalid {
+                    bail!(
+                        "workspace root(s) reported by the MCP client are not valid project repositories (broad/system or missing directories are refused); pass the 'repo' argument with an absolute path to your project"
+                    );
+                } else {
+                    #[cfg(test)]
+                    let cwd_opt = match cwd_override {
+                        Some(p) => Some(p.clone()),
+                        None => std::env::current_dir().ok(),
+                    };
+                    #[cfg(not(test))]
+                    let cwd_opt = std::env::current_dir().ok();
+
+                    match cwd_opt
+                        .and_then(|p| p.canonicalize().ok())
+                        .filter(|p| p.is_dir() && !is_refused_repo_root(p))
+                    {
+                        Some(cwd) => cwd,
+                        None => bail!(
+                            "no repository selected (no workspace root reported by the MCP client and current working directory is not a project repository); pass the 'repo' argument with an absolute path to your project"
+                        ),
+                    }
+                };
+
+                let db = pool.get_or_open(&target_repo)?;
+                if auto_refresh {
+                    scanner::scan_repo(&target_repo, db, false)?;
+                } else {
+                    db.check_schema()?;
+                }
+                dispatch_tool(name, args, &target_repo, db)
+            }
+        }
+    }
+}
+
+fn parse_optional_repo_arg(args: &Value) -> Result<Option<&str>> {
+    match args.get("repo") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                return Ok(None);
+            }
+            if s.len() > MAX_REPO_ARG_LEN {
+                bail!("'repo' exceeds maximum length of {MAX_REPO_ARG_LEN} bytes");
+            }
+            if s.chars().any(query::is_unsafe_char) {
+                bail!("'repo' must not contain control or bidi format characters");
+            }
+            if !Path::new(s).is_absolute() {
+                bail!("'repo' must be an absolute path");
+            }
+            Ok(Some(s.as_str()))
+        }
+        Some(_) => bail!("'repo' must be a string"),
+    }
+}
+
+fn validate_existing_dir(raw: &str) -> Result<PathBuf> {
+    let p = Path::new(raw);
+    if !p.is_dir() {
+        bail!(
+            "repository path does not exist or is not a directory: {}",
+            query::sanitize_inline(raw)
+        );
+    }
+    p.canonicalize().with_context(|| {
+        format!(
+            "failed to canonicalize repository path: {}",
+            query::sanitize_inline(raw)
+        )
+    })
+}
+
+fn first_live_valid_root(roots: &[PathBuf]) -> Option<PathBuf> {
+    for r in roots {
+        if r.is_dir()
+            && let Ok(canon) = r.canonicalize()
+            && !is_refused_repo_root(&canon)
+        {
+            return Some(canon);
+        }
+    }
+    None
+}
+
+fn validate_root_uris(uris: &[&str]) -> Vec<PathBuf> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut out = Vec::new();
+    for &uri in uris {
+        if let Some(path) = parse_file_uri(uri)
+            && path.is_dir()
+            && let Ok(canon) = path.canonicalize()
+            && !is_refused_repo_root(&canon)
+            && seen.insert(canon.clone())
+        {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+/// Decodes a local `file://` URI into a filesystem `PathBuf`.
+/// Rejects remote hosts, non-`file://` schemes, invalid percent-escapes, NUL bytes,
+/// control/bidi characters, and invalid UTF-8.
+fn parse_file_uri(uri: &str) -> Option<PathBuf> {
+    if uri.len() > MAX_REPO_ARG_LEN {
+        return None;
+    }
+    let rest = uri.strip_prefix("file://")?;
+    // Strip optional RFC 8089 query/fragment.
+    let no_frag = rest.split('#').next().unwrap_or(rest);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+
+    let encoded_path = if let Some(p) = no_query.strip_prefix('/') {
+        // `file:///...` (empty authority)
+        format!("/{p}")
+    } else if let Some(after_host) = no_query.strip_prefix("localhost/") {
+        format!("/{after_host}")
+    } else if no_query.eq_ignore_ascii_case("localhost") {
+        "/".to_string()
+    } else {
+        // Non-empty non-localhost authority (remote host / UNC) -> reject.
+        return None;
+    };
+
+    let decoded = percent_decode_utf8(&encoded_path)?;
+    if decoded.is_empty() || decoded.chars().any(query::is_unsafe_char) {
         return None;
     }
 
-    let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": { "tools": {} },
-            "serverInfo": {
-                "name": "cairn",
-                "version": env!("CARGO_PKG_VERSION")
+    #[cfg(windows)]
+    let final_path = {
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            decoded[1..].replace('/', "\\")
+        } else {
+            return None;
+        }
+    };
+    #[cfg(not(windows))]
+    let final_path = decoded;
+
+    let path = PathBuf::from(final_path);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
             }
-        })),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-        "tools/call" => {
-            let params = req.get("params").cloned().unwrap_or(Value::Null);
-            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            let val = (hi << 4) | lo;
+            if val == 0 {
+                return None;
+            }
+            out.push(val);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
 
-            if !is_known_tool(name) {
-                Err((-32602, format!("unknown tool: {name}")))
-            } else {
-                let prep = if auto_refresh {
-                    scanner::scan_repo(repo_root, db, false).map(|_| ())
-                } else {
-                    db.check_schema()
-                };
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 
-                match prep.and_then(|()| dispatch_tool(name, &args, repo_root, db)) {
-                    Ok(text) => Ok(json!({
-                        "content": [{ "type": "text", "text": text }]
-                    })),
-                    Err(err) => Ok(json!({
-                        "content": [{ "type": "text", "text": err.to_string() }],
-                        "isError": true
-                    })),
-                }
+/// Refuses indexing filesystem roots, user home directories, temp roots, and OS system
+/// directories in multi-repo mode so a global MCP server launched in `$HOME` or `/`
+/// never crawls the machine.
+fn is_refused_repo_root(canonical_path: &Path) -> bool {
+    if canonical_path.parent().is_none() {
+        return true;
+    }
+
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty()
+            && let Ok(home) = Path::new(&val).canonicalize()
+            && canonical_path == home
+        {
+            return true;
+        }
+    }
+
+    if let Ok(tmp) = std::env::temp_dir().canonicalize()
+        && canonical_path == tmp
+    {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        // Broad top-level containers: refuse the directory itself, but allow project
+        // subdirectories beneath them (e.g. `/home/user/proj`, `/tmp/test-repo`, `/var/home/...`).
+        const EXACT_REFUSED: &[&str] = &[
+            "/usr",
+            "/var",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/opt",
+            "/run",
+            "/home",
+            "/Users",
+            "/Volumes",
+            "/mnt",
+            "/media",
+            "/System",
+            "/Library",
+            "/Applications",
+            "/private",
+            "/private/var",
+            "/tmp",
+            "/private/tmp",
+        ];
+        for raw in EXACT_REFUSED {
+            let p = Path::new(raw);
+            if canonical_path == p {
+                return true;
+            }
+            if let Ok(c) = p.canonicalize()
+                && canonical_path == c
+            {
+                return true;
             }
         }
-        other => Err((-32601, format!("method not found: {other}"))),
-    };
 
-    let response = match result {
-        Ok(val) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": val
-        }),
-        Err((code, message)) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": code, "message": message }
-        }),
-    };
-    Some(response.to_string())
+        // Virtual/system configuration trees: never valid code repositories even in subdirs.
+        const SUBTREE_REFUSED: &[&str] = &["/etc", "/proc", "/sys", "/dev", "/boot", "/root"];
+        for raw in SUBTREE_REFUSED {
+            let p = Path::new(raw);
+            if canonical_path == p || canonical_path.starts_with(p) {
+                return true;
+            }
+            if let Ok(c) = p.canonicalize()
+                && (canonical_path == c || canonical_path.starts_with(&c))
+            {
+                return true;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        for var in [
+            "WINDIR",
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+        ] {
+            if let Some(val) = std::env::var_os(var)
+                && !val.is_empty()
+                && let Ok(sys) = Path::new(&val).canonicalize()
+                && (canonical_path == sys || canonical_path.starts_with(&sys))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn format_repo_display(path: &Path) -> String {
+    let raw = clean_verbatim_prefix(&path.to_string_lossy());
+    query::sanitize_inline(&raw)
 }
 
 fn is_known_tool(name: &str) -> bool {
@@ -176,8 +800,13 @@ fn is_known_tool(name: &str) -> bool {
 fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> Result<String> {
     match name {
         "cairn_map" => {
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 500) as usize;
-            query::cmd_map(db, limit)
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 500) as usize;
+            let body = query::cmd_map(db, limit)?;
+            Ok(format!("Repository: {}\n{body}", format_repo_display(repo_root)))
         }
         "cairn_outline" => {
             let file = req_str(args, "file")?;
@@ -199,7 +828,11 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
                 })?),
                 None => None,
             };
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25).clamp(1, 500) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(25)
+                .clamp(1, 500) as usize;
             query::cmd_find(db, q, lang, kind, limit)
         }
         "cairn_show" => {
@@ -210,19 +843,31 @@ fn dispatch_tool(name: &str, args: &Value, repo_root: &Path, db: &Database) -> R
         "cairn_callers" => {
             let target = req_str(args, "target")?;
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40).clamp(1, 500) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(40)
+                .clamp(1, 500) as usize;
             query::cmd_callers(db, target, depth, limit)
         }
         "cairn_callees" => {
             let target = req_str(args, "target")?;
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40).clamp(1, 500) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(40)
+                .clamp(1, 500) as usize;
             query::cmd_callees(db, target, depth, limit)
         }
         "cairn_impact" => {
             let target = req_str(args, "target")?;
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(60).clamp(1, 500) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60)
+                .clamp(1, 500) as usize;
             query::cmd_impact(db, target, depth, limit)
         }
         "cairn_diff_impact" => {
@@ -388,14 +1033,23 @@ fn req_str<'a>(args: &'a Value, field: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow::anyhow!("missing required string argument '{field}'"))
 }
 
+fn repo_prop() -> Value {
+    json!({
+        "type": "string",
+        "description": "Optional absolute path to the repository root (multi-repo mode; defaults to the active MCP workspace root or server --repo)."
+    })
+}
+
 fn tool_definitions() -> Value {
+    let repo = repo_prop();
     json!([
         {
             "name": "cairn_map",
-            "description": "Compact repository overview: indexed counts, languages, top directories, and entry points.",
+            "description": "Compact repository overview: active repo path, indexed counts, languages, top directories, and entry points.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo,
                     "limit": { "type": "integer", "description": "Max directories and entry points (default 20)." }
                 }
             }
@@ -406,6 +1060,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo,
                     "file": { "type": "string", "description": "File path or suffix to match." }
                 },
                 "required": ["file"]
@@ -417,6 +1072,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo,
                     "query": { "type": "string", "description": "Search query." },
                     "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, glsl, python, cpp, javascript, typescript, zig)." },
                     "kind": { "type": "string", "description": "Optional symbol kind filter (fn, method, struct, shader, ...)." },
@@ -431,6 +1087,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo,
                     "target": { "type": "string", "description": "Symbol #id, qualified name, name, or file:name." },
                     "context": { "type": "integer", "description": "Extra context lines before and after (default 0)." }
                 },
@@ -443,6 +1100,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo,
                     "target": { "type": "string", "description": "Symbol id, qualified name, name, or file:name." },
                     "depth": { "type": "integer", "description": "BFS depth 1..=4 (default 1)." },
                     "limit": { "type": "integer", "description": "Max edges to emit (default 40)." }
@@ -456,6 +1114,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo,
                     "target": { "type": "string", "description": "Symbol id, qualified name, name, or file:name." },
                     "depth": { "type": "integer", "description": "BFS depth 1..=4 (default 1)." },
                     "limit": { "type": "integer", "description": "Max edges to emit (default 40)." }
@@ -469,6 +1128,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo,
                     "target": { "type": "string", "description": "Symbol id, qualified name, name, or file:name." },
                     "depth": { "type": "integer", "description": "BFS depth 1..=4 (default 3)." },
                     "limit": { "type": "integer", "description": "Max callers to inspect (default 60)." }
@@ -482,6 +1142,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo,
                     "base": { "type": "string", "description": "Optional base git ref to diff against (cannot be combined with staged)." },
                     "staged": { "type": "boolean", "description": "If true, diff only staged changes (cannot be combined with base)." },
                     "depth": { "type": "integer", "description": "BFS depth 1..=4 (default 3)." },
@@ -495,6 +1156,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo,
                     "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, glsl, python, cpp, javascript, typescript, zig)." },
                     "by": { "type": "string", "description": "Sort key: score, fan-in, fan-out, or size (default score)." },
                     "limit": { "type": "integer", "description": "Max symbols to return (default 15, max 200)." }
@@ -507,6 +1169,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo,
                     "query": { "type": "string", "description": "Search query or target (file:symbol, #id)." },
                     "lang": { "type": "string", "description": "Optional language filter (rust, wgsl, glsl, python, cpp, javascript, typescript, zig)." },
                     "max_symbols": { "type": "integer", "description": "Max symbols to expand with source (default 3, max 8)." },
@@ -521,6 +1184,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo,
                     "from": {
                         "description": "Optional entry symbol(s) or file(s) for reachability mode (string or array of strings).",
                         "oneOf": [
@@ -540,6 +1204,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo,
                     "from": { "type": "string", "description": "Starting symbol (#id, qualified name, name, file:name, or file path)." },
                     "to": { "type": "string", "description": "Target symbol (#id, qualified name, name, file:name, or file path)." },
                     "max_depth": { "type": "integer", "description": "Maximum path length in hops 1..=15 (default 8)." },
@@ -557,6 +1222,54 @@ fn tool_definitions() -> Value {
 mod tests {
     use super::*;
     use crate::model::{ExtractedFile, ExtractedSymbol};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cairn-mcp-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn path_to_file_uri(path: &Path) -> String {
+        let canon = path.canonicalize().unwrap();
+        let raw = clean_verbatim_prefix(&canon.to_string_lossy()).replace('\\', "/");
+        let prefixed = if raw.starts_with('/') {
+            raw
+        } else {
+            format!("/{raw}")
+        };
+        let mut encoded = String::from("file://");
+        for b in prefixed.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+                encoded.push(b as char);
+            } else {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+        encoded
+    }
+
+    fn multi_repo_server_for_test(cache_dir: &Path, cwd_override: Option<PathBuf>) -> McpServer<'static> {
+        std::fs::create_dir_all(cache_dir).unwrap();
+        let mut server = McpServer::new_multi_repo(true);
+        if let ServerMode::MultiRepo {
+            pool,
+            cwd_override: slot,
+            ..
+        } = &mut server.mode
+        {
+            pool.cache_dir_override = Some(cache_dir.to_path_buf());
+            *slot = cwd_override;
+        }
+        server
+    }
 
     #[test]
     fn mcp_initialize_list_and_call() {
@@ -616,28 +1329,18 @@ mod tests {
         )
         .unwrap();
         let list_val: Value = serde_json::from_str(&list_resp).unwrap();
-        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 12);
-        assert!(
-            list_val["result"]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["name"] == "cairn_diff_impact")
-        );
-        assert!(
-            list_val["result"]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["name"] == "cairn_dead")
-        );
-        assert!(
-            list_val["result"]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["name"] == "cairn_trace")
-        );
+        let tools = list_val["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 12);
+        for t in tools {
+            assert!(
+                t["inputSchema"]["properties"]["repo"].is_object(),
+                "tool {} missing optional 'repo' schema property",
+                t["name"]
+            );
+        }
+        assert!(tools.iter().any(|t| t["name"] == "cairn_diff_impact"));
+        assert!(tools.iter().any(|t| t["name"] == "cairn_dead"));
+        assert!(tools.iter().any(|t| t["name"] == "cairn_trace"));
 
         let bad_diff_combo = handle_json_rpc_line(
             r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"cairn_diff_impact","arguments":{"base":"HEAD","staged":true}}}"#,
@@ -751,8 +1454,7 @@ mod tests {
         let bad_sort_val: Value = serde_json::from_str(&bad_sort).unwrap();
         assert_eq!(bad_sort_val["result"]["isError"], true);
 
-        let explore_dir = std::env::temp_dir().join(format!("cairn-mcp-explore-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&explore_dir);
+        let explore_dir = temp_test_dir("explore");
         std::fs::create_dir_all(explore_dir.join("src")).unwrap();
         std::fs::write(explore_dir.join("src/lib.rs"), "fn alpha() {\n    // body\n}\n").unwrap();
         let explore_resp = handle_json_rpc_line(
@@ -768,8 +1470,7 @@ mod tests {
         assert!(explore_text.lines().count() <= 30);
         let _ = std::fs::remove_dir_all(&explore_dir);
 
-        let dead_dir = std::env::temp_dir().join(format!("cairn-mcp-dead-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dead_dir);
+        let dead_dir = temp_test_dir("dead");
         std::fs::create_dir_all(dead_dir.join("src")).unwrap();
         std::fs::write(dead_dir.join("src/lib.rs"), "fn unused_helper() {}\n").unwrap();
         let mut dead_db = Database::open_in_memory().unwrap();
@@ -801,8 +1502,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dead_dir);
 
-        let trace_dir = std::env::temp_dir().join(format!("cairn-mcp-trace-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&trace_dir);
+        let trace_dir = temp_test_dir("trace");
         std::fs::create_dir_all(trace_dir.join("src")).unwrap();
         std::fs::write(
             trace_dir.join("src/lib.rs"),
@@ -857,9 +1557,7 @@ mod tests {
 
     #[test]
     fn mcp_returns_error_when_db_upgraded_to_newer_schema() {
-        let dir = std::env::temp_dir().join(format!("cairn-mcp-schema-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_test_dir("schema");
         let db_path = dir.join("index.db");
         let mut db = Database::open(&db_path).unwrap();
         db.set_meta("schema_version", "99").unwrap();
@@ -882,5 +1580,274 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_repo_roots_list_and_per_call_repo_override() {
+        let base = temp_test_dir("multirepo");
+        let cache = base.join("cache");
+        let repo_a = base.join("Concepts jeu");
+        let repo_b = base.join("voxel_engine");
+        let repo_c = base.join("other_app");
+        for (d, file, src) in [
+            (&repo_a, "src/lib.rs", "pub fn alpha_only() {}\n"),
+            (&repo_b, "src/chunk.zig", "pub fn beta_voxel() void {}\n"),
+            (&repo_c, "src/main.py", "def gamma_py():\n    return 1\n"),
+        ] {
+            std::fs::create_dir_all(d.join("src")).unwrap();
+            std::fs::write(d.join(file), src).unwrap();
+        }
+
+        let mut srv = multi_repo_server_for_test(&cache, Some(std::env::temp_dir()));
+
+        // 1. Initialize advertising roots capability.
+        let init_out = srv.handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"roots":{"listChanged":true}}}}"#,
+        );
+        assert_eq!(init_out.len(), 1);
+
+        // 2. notifications/initialized triggers server-initiated roots/list.
+        let roots_req = srv.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        assert_eq!(roots_req.len(), 1);
+        let req_val: Value = serde_json::from_str(&roots_req[0]).unwrap();
+        assert_eq!(req_val["method"], "roots/list");
+        let req_id_1 = req_val["id"].as_str().unwrap().to_string();
+
+        // 3. Client replies with percent-encoded space path ("Concepts%20jeu").
+        let uri_a = path_to_file_uri(&repo_a);
+        assert!(uri_a.contains("Concepts%20jeu"), "{uri_a}");
+        let ack = srv.handle_line(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id_1,
+            "result": { "roots": [{ "uri": uri_a, "name": "Concepts jeu" }] }
+        }).to_string());
+        assert!(ack.is_empty(), "must not reply to client response");
+
+        // 4. Default tool call now targets repo_a and reports Repository header in cairn_map.
+        let map_a = srv.handle_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cairn_map","arguments":{}}}"#,
+        );
+        let map_a_text = serde_json::from_str::<Value>(&map_a[0]).unwrap()["result"]["content"][0]
+            ["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(map_a_text.starts_with("Repository: "), "{map_a_text}");
+        assert!(map_a_text.contains("Concepts jeu"), "{map_a_text}");
+
+        let find_a = srv.handle_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cairn_find","arguments":{"query":"alpha_only"}}}"#,
+        );
+        assert!(find_a[0].contains("alpha_only"), "{}", find_a[0]);
+
+        // 5. Explicit `repo` override targets repo_c without changing active root.
+        let canon_c = repo_c.canonicalize().unwrap();
+        let find_c = srv.handle_line(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "cairn_find",
+                "arguments": {
+                    "repo": canon_c.to_string_lossy(),
+                    "query": "gamma_py"
+                }
+            }
+        }).to_string());
+        assert!(find_c[0].contains("gamma_py"), "{}", find_c[0]);
+
+        // Active root is still repo_a when `repo` is omitted.
+        let still_a = srv.handle_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cairn_find","arguments":{"query":"alpha_only"}}}"#,
+        );
+        assert!(still_a[0].contains("alpha_only"), "{}", still_a[0]);
+
+        // 6. Client emits roots/list_changed -> server requests roots/list again -> switches to repo_b.
+        let roots_req_2 =
+            srv.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#);
+        assert_eq!(roots_req_2.len(), 1);
+        let req_id_2 = serde_json::from_str::<Value>(&roots_req_2[0]).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let uri_b = path_to_file_uri(&repo_b);
+        let ack2 = srv.handle_line(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id_2,
+            "result": { "roots": [{ "uri": uri_b }] }
+        }).to_string());
+        assert!(ack2.is_empty());
+
+        // Stale out-of-order response with old req_id_1 must be ignored.
+        let _ = srv.handle_line(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id_1,
+            "result": { "roots": [{ "uri": uri_a }] }
+        }).to_string());
+
+        let find_b = srv.handle_line(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"cairn_find","arguments":{"query":"beta_voxel"}}}"#,
+        );
+        assert!(find_b[0].contains("beta_voxel"), "{}", find_b[0]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_repo_security_refuses_broad_dirs_relative_paths_and_pinned_escape() {
+        let base = temp_test_dir("security");
+        let cache = base.join("cache");
+        let repo_a = base.join("repo_a");
+        let repo_b = base.join("repo_b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        std::fs::write(repo_a.join("a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(repo_b.join("b.rs"), "pub fn b() {}\n").unwrap();
+
+        // 1. Multi-repo server launched in temp root (refused dir) with no roots refuses default call.
+        let mut srv = multi_repo_server_for_test(&cache, Some(std::env::temp_dir()));
+        let no_repo = srv.handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cairn_map","arguments":{}}}"#,
+        );
+        let no_repo_val: Value = serde_json::from_str(&no_repo[0]).unwrap();
+        assert_eq!(no_repo_val["result"]["isError"], true);
+        assert!(
+            no_repo_val["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("no repository selected")
+        );
+
+        // 2. Relative path, non-string, control/bidi chars, and broad/system dirs are rejected.
+        for bad_arg in [
+            json!("relative/path"),
+            json!(123),
+            json!("/tmp/evil\u{202e}path"),
+            json!("/tmp/evil\npath"),
+            json!(std::env::temp_dir().to_string_lossy().to_string()),
+        ] {
+            let resp = srv.handle_line(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "cairn_map", "arguments": { "repo": bad_arg } }
+            }).to_string());
+            let val: Value = serde_json::from_str(&resp[0]).unwrap();
+            assert_eq!(val["result"]["isError"], true, "expected error for {bad_arg}");
+        }
+
+        #[cfg(unix)]
+        for sys_dir in ["/", "/etc", "/proc"] {
+            if Path::new(sys_dir).is_dir() {
+                let resp = srv.handle_line(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "cairn_map", "arguments": { "repo": sys_dir } }
+                }).to_string());
+                let val: Value = serde_json::from_str(&resp[0]).unwrap();
+                assert_eq!(val["result"]["isError"], true, "expected refusal for {sys_dir}");
+            }
+        }
+
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+            && Path::new(&home).is_dir()
+        {
+            let resp = srv.handle_line(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "cairn_map", "arguments": { "repo": Path::new(&home).to_string_lossy() } }
+            }).to_string());
+            let val: Value = serde_json::from_str(&resp[0]).unwrap();
+            assert_eq!(val["result"]["isError"], true, "home directory must be refused");
+        }
+
+        // 3. Pinned server allows same repo, rejects switching to a different repo.
+        let mut pinned_db = Database::open_in_memory().unwrap();
+        let mut pinned = McpServer::new_pinned(&repo_a, &mut pinned_db, true);
+        let ok_same = pinned.handle_line(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "cairn_map",
+                "arguments": { "repo": repo_a.canonicalize().unwrap().to_string_lossy() }
+            }
+        }).to_string());
+        let ok_val: Value = serde_json::from_str(&ok_same[0]).unwrap();
+        assert_ne!(ok_val["result"]["isError"], true, "{ok_val}");
+
+        let bad_switch = pinned.handle_line(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "cairn_map",
+                "arguments": { "repo": repo_b.canonicalize().unwrap().to_string_lossy() }
+            }
+        }).to_string());
+        let bad_val: Value = serde_json::from_str(&bad_switch[0]).unwrap();
+        assert_eq!(bad_val["result"]["isError"], true);
+        assert!(
+            bad_val["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("pinned")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_repo_db_pool_evicts_lru_and_file_uri_validation() {
+        // URI validation edge cases.
+        assert!(parse_file_uri("https://example.com/repo").is_none());
+        assert!(parse_file_uri("file://evil.host/tmp/repo").is_none());
+        assert!(parse_file_uri("file:///tmp/bad%00path").is_none());
+        assert!(parse_file_uri("file:///tmp/bad%ZZpath").is_none());
+        assert!(parse_file_uri("file:///tmp/bad%FFpath").is_none());
+        assert!(parse_file_uri("file:///tmp/bad%2").is_none());
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                parse_file_uri("file:///tmp/Concepts%20jeu"),
+                Some(PathBuf::from("/tmp/Concepts jeu"))
+            );
+            assert_eq!(
+                parse_file_uri("file://localhost/tmp/my%20repo?q=1#frag"),
+                Some(PathBuf::from("/tmp/my repo"))
+            );
+        }
+
+        // DbPool LRU cap (MAX_CACHED_DBS = 8): querying 10 distinct repos succeeds and bounds cache.
+        let base = temp_test_dir("pool");
+        let cache = base.join("cache");
+        let mut srv = multi_repo_server_for_test(&cache, Some(std::env::temp_dir()));
+        for i in 0..(MAX_CACHED_DBS + 2) {
+            let repo = base.join(format!("repo_{i}"));
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::write(repo.join("lib.rs"), format!("pub fn fn_{i}() {{}}\n")).unwrap();
+            let resp = srv.handle_line(&json!({
+                "jsonrpc": "2.0",
+                "id": i + 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "cairn_find",
+                    "arguments": {
+                        "repo": repo.canonicalize().unwrap().to_string_lossy(),
+                        "query": format!("fn_{i}")
+                    }
+                }
+            }).to_string());
+            assert!(resp[0].contains(&format!("fn_{i}")), "{}", resp[0]);
+        }
+        if let ServerMode::MultiRepo { pool, .. } = &srv.mode {
+            assert_eq!(pool.entries.len(), MAX_CACHED_DBS);
+        } else {
+            panic!("expected MultiRepo mode");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
