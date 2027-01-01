@@ -58,8 +58,10 @@ One Rust binary that indexes your repository into SQLite and gives short answers
 | `callers <symbol>` | `cairn_callers` | Incoming callers (plus Rust `include_*!`, Zig `@embedFile`, and C++/GLSL `#include` links for shader files) |
 | `callees <symbol>` | `cairn_callees` | Outgoing calls, uniform reads, imports, and file includes |
 | `impact <symbol>` | `cairn_impact` | Transitive blast radius of changing one symbol, grouped by file |
-| `map` | `cairn_map` | Compact repository overview: languages, top directories, and entry points |
-| `mcp-config` | — | Print ready-to-paste `mcpServers` JSON with absolute paths (does not create/open DB) |
+| `map` | `cairn_map` | Compact repository overview: active repo path (MCP), languages, top directories, and entry points |
+| `mcp-config [--global]` | — | Print ready-to-paste `mcpServers` JSON (global multi-repo with `--global`, or pinned to one repo; does not create/open DB) |
+
+*In global multi-repo mode (`cairn mcp` without `--repo`), every MCP tool also accepts an optional `repo` parameter (absolute path) and automatically tracks the client's workspace via MCP `roots/list`.*
 
 ### In Detail
 
@@ -68,7 +70,7 @@ One Rust binary that indexes your repository into SQLite and gives short answers
 - **Pre-commit diff blast radius (`impact --diff`)** — maps `git diff` (`--staged`, `--base main...HEAD`, untracked files) to modified and deleted/renamed symbols and lists every affected transitive caller.
 - **Read-only dead-code & reachability tree-shaking (`dead`)** — detects unused callables, dead-code islands (`A ↔ B`), and unreferenced files in repo-wide orphan mode or entry-point reachability mode (`--from main`).
 - **Cross-file & cross-language linking** — links Rust ↔ WGSL (`include_str!`, `include_bytes!`, `include!`, `concat!(...)`), Zig ↔ GLSL/WGSL (`@embedFile`, `@import`, `@cInclude`, file-module calls), GLSL `#include "..."`, JavaScript ↔ TypeScript/TSX (NodeNext `.js`→`.ts`, barrels, CommonJS/ESM, JSX), C++ `#include "..."`, and Rust `module::fn` / turbofish `f::<T>()` calls.
-- **Incremental auto-refresh & dual CLI + MCP interface** — checks `(mtime, size)` in a few milliseconds before every query; exposes 12 compact CLI commands and 12 stdio JSON-RPC 2.0 MCP tools (`cairn mcp-config` generates ready-to-paste config in one command).
+- **Incremental auto-refresh & dual CLI + multi-repo MCP interface** — checks `(mtime, size)` in a few milliseconds before every query; exposes 12 compact CLI commands and a multi-repo stdio JSON-RPC 2.0 MCP server with 12 tools (tracks active workspaces via `roots/list`, accepts optional per-call `repo`, and `cairn mcp-config --global` generates one config for all projects).
 
 ## Status (v0.9)
 
@@ -89,6 +91,9 @@ Known limitations:
 - **Inherited methods**: `self.` calls (Python) are qualified to the enclosing class (`Sub::method`) without walking inheritance hierarchies, so `callers Base::method` will not include calls made on a subclass instance via `self.method()`.
 - **C++ macros**: a class written behind an export macro (`class API Motion { ... }`) is not indexed as a class, so calls on its objects are marked `ambiguous`.
 - TypeScript `export import x = require(...)` re-export syntax does not emit an include/import edge.
+- **Multi-repo MCP mode**:
+  - When the client reports several workspace folders, only the first valid one is used by default; pass `repo` to query the others.
+  - Workspace folders must be reported as percent-encoded `file://` URIs. If a client sends a folder name containing `#`, `?`, or `%` as is, the folder is refused, or cut at the `#` or `?` (`/work/C# app` is read as `/work/C`, which is used if it exists). The `repo` parameter takes the plain path and is not affected.
 - **Dead-code analysis scope**:
   - `cairn dead` cannot see callers located in non-UTF-8, HTML/template (e.g. `.html`/`.astro`/`.svelte`), `.gitignored`, or >16 MiB files.
   - In default orphan mode, functions called only by tests are treated as referenced and not flagged; pass `--from <entry>` to surface code unreachable from production entry points.
@@ -137,10 +142,10 @@ Download prebuilt archives from [GitHub Releases](https://github.com/fr4gments/c
 - **Windows**: `.zip` for `x86_64`
 - **Checksums**: verify downloads against `SHA256SUMS.txt` attached to each release.
 
-Example (Linux/macOS, `v0.9.6`):
+Example (Linux/macOS, `v0.9.7`):
 
 ```bash
-TAG="v0.9.6"
+TAG="v0.9.7"
 TARGET="x86_64-unknown-linux-musl" # or x86_64-unknown-linux-gnu, aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
 curl -fsSLO "https://github.com/fr4gments/cairn/releases/download/${TAG}/cairn-${TAG}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/fr4gments/cairn/releases/download/${TAG}/SHA256SUMS.txt"
@@ -319,9 +324,10 @@ Run `cairn` as a stdio MCP server exposing 12 tools (`cairn_map`, `cairn_outline
 ### Global multi-repo mode (recommended)
 
 Start `cairn mcp` **without `--repo`** so one global MCP entry works across every project on your machine:
-- Automatically tracks the client's active workspace via MCP **`roots/list`** and `notifications/roots/list_changed` (falling back to the process working directory when it is a project folder).
+- Automatically tracks the client's active workspace via MCP **`roots/list`** and `notifications/roots/list_changed` (falling back to the process working directory when it holds `.git` or a project file such as `Cargo.toml`, `package.json`, `pyproject.toml`, `build.zig`, or `CMakeLists.txt`).
+- Never guesses: when the workspace folder is invalid, was deleted, or has not been reported yet, tools return an error asking for `repo` instead of answering about another project.
 - Every MCP tool accepts an optional **`repo`** parameter (absolute path) to target any repository on demand, backed by a bounded LRU cache of SQLite connections.
-- Refuses to index broad/system directories (`/`, `$HOME`, `/etc`, `/proc`, `/tmp` itself, etc.) so a global server launched from `$HOME` never scans your home directory.
+- Refuses to index [broad/system directories](#refused-directories), so a global server launched from `$HOME` never scans your home directory.
 
 Generate a ready-to-paste global `mcpServers` JSON snippet (does not create or open any database):
 
@@ -339,6 +345,25 @@ cairn mcp-config --global
   }
 }
 ```
+
+For TOML-based MCP clients (e.g. `~/.codex/config.toml`), omit `--repo` as well:
+
+```toml
+[mcp_servers.cairn]
+command = "/home/you/.local/bin/cairn"
+args = ["mcp"]
+```
+
+#### Refused directories
+
+In multi-repo mode, these directories are refused wherever they come from (client workspace, `repo` parameter, or working directory):
+
+- **The directory itself, but not the projects inside it**: the filesystem root, your home directory, the temporary directory, `/home`, `/root`, `/usr`, `/var`, `/opt`, `/run`, `/mnt`, `/media`, and their macOS counterparts (`/Users`, `/Volumes`, `/Library`, `/Applications`...).
+- **The directory and everything below it**: `/etc`, `/proc`, `/sys`, `/dev`, `/boot`, and on Windows `%WINDIR%`, `%ProgramFiles%`, and `%ProgramData%`.
+
+The working directory must also hold `.git` or a project file, since it may be any folder the client was started from. A subfolder such as `my-project/src` does not qualify: pass `repo` with the project root.
+
+Any other large folder (e.g. `~/Documents`) is accepted, and indexed in full, when you open it as your workspace or name it in `repo`. Pinned mode has no refused directories: `--repo` is always your own choice.
 
 ### Pinned single-repository mode
 
@@ -373,6 +398,7 @@ Before reading large `.rs`, `.wgsl`, `.glsl`/`.vert`/`.frag`/`.comp`, `.py`, `.c
 - `cairn impact --diff [--staged | --base <ref>]` (aggregated blast radius of modified symbols from `git diff`)
 - `cairn hotspots [--by score|fan-in|fan-out|size]` (coupling and size radar)
 - `cairn dead [--include-exported | --from <entry>]` (unused symbols, dead-code islands, unreferenced files)
+When using the global multi-repo MCP server (`cairn_*` tools), check `cairn_map` to verify the active repo or pass `repo: "/abs/path/to/repo"` to target another repository.
 ```
 
 ## Adding a New Language
@@ -397,8 +423,8 @@ Before reading large `.rs`, `.wgsl`, `.glsl`/`.vert`/`.frag`/`.comp`, `.py`, `.c
 - `src/dead.rs` — unused symbol, dead-code island, and unreferenced file detector (orphan and `--from` reachability modes).
 - `src/trace.rs` — shortest call/include path finder between two symbols or files.
 - `src/query.rs` — target resolver and compact plain-text formatters.
-- `src/mcp.rs` — newline-delimited JSON-RPC 2.0 MCP server over stdio.
-- `src/mcp_config.rs` — ready-to-paste `mcpServers` JSON configuration generator.
+- `src/mcp.rs` — newline-delimited JSON-RPC 2.0 MCP server over stdio (global multi-repo mode via `roots/list`, per-call `repo`, and bounded SQLite pool, or single-repo pinned mode).
+- `src/mcp_config.rs` — ready-to-paste `mcpServers` JSON configuration generator (per-repo pinned or `--global` multi-repo).
 - `src/main.rs` — `clap` CLI entrypoint.
 
 ## License

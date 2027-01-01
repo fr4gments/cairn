@@ -149,8 +149,9 @@ enum ServerMode<'a> {
     MultiRepo {
         pool: DbPool,
         roots: Vec<PathBuf>,
-        /// True when the client replied to `roots/list` with >= 1 root, all of which were
-        /// refused or invalid (prevents silently falling back to an unrelated `cwd`).
+        /// True when the client announced >= 1 workspace folder (`roots/list` or `initialize`),
+        /// all of which were refused or invalid (prevents silently falling back to an
+        /// unrelated `cwd`).
         reported_roots_all_invalid: bool,
         client_supports_roots: bool,
         next_roots_seq: u64,
@@ -332,6 +333,7 @@ impl<'a> McpServer<'a> {
     fn handle_initialize(&mut self, params: &Value) {
         let ServerMode::MultiRepo {
             roots,
+            reported_roots_all_invalid,
             client_supports_roots,
             ..
         } = &mut self.mode
@@ -361,8 +363,10 @@ impl<'a> McpServer<'a> {
             {
                 uris.push(uri);
             }
+            uris.retain(|uri| !uri.is_empty());
             if !uris.is_empty() {
                 *roots = validate_root_uris(&uris);
+                *reported_roots_all_invalid = roots.is_empty();
             }
         }
     }
@@ -472,10 +476,15 @@ impl<'a> McpServer<'a> {
                 pool,
                 roots,
                 reported_roots_all_invalid,
+                client_supports_roots,
+                next_roots_seq,
+                applied_roots_seq,
                 #[cfg(test)]
                 cwd_override,
-                ..
             } => {
+                // The client has a workspace to report (or a new one), but we do not know it yet.
+                let roots_pending = *next_roots_seq > *applied_roots_seq
+                    || (*client_supports_roots && *next_roots_seq == 0);
                 let target_repo = if let Some(req_repo) = explicit_repo {
                     let canon = validate_existing_dir(req_repo)?;
                     if is_refused_repo_root(&canon) {
@@ -485,8 +494,20 @@ impl<'a> McpServer<'a> {
                         );
                     }
                     canon
-                } else if let Some(root) = first_live_valid_root(roots) {
-                    root
+                } else if roots_pending {
+                    bail!(
+                        "the MCP client has not reported its workspace folder yet; call the tool again, or pass the 'repo' argument with an absolute path to your project"
+                    );
+                } else if let Some(root) = roots.first() {
+                    // Never move on to another folder by ourselves: the answer would be about
+                    // a project that the caller did not ask for.
+                    match live_root(root) {
+                        Some(canon) => canon,
+                        None => bail!(
+                            "workspace folder '{}' reported by the MCP client is no longer available; pass the 'repo' argument with an absolute path to your project",
+                            format_repo_display(root)
+                        ),
+                    }
                 } else if *reported_roots_all_invalid {
                     bail!(
                         "workspace root(s) reported by the MCP client are not valid project repositories (broad/system or missing directories are refused); pass the 'repo' argument with an absolute path to your project"
@@ -502,11 +523,11 @@ impl<'a> McpServer<'a> {
 
                     match cwd_opt
                         .and_then(|p| p.canonicalize().ok())
-                        .filter(|p| p.is_dir() && !is_refused_repo_root(p))
+                        .filter(|p| !is_refused_repo_root(p) && has_project_marker(p))
                     {
                         Some(cwd) => cwd,
                         None => bail!(
-                            "no repository selected (no workspace root reported by the MCP client and current working directory is not a project repository); pass the 'repo' argument with an absolute path to your project"
+                            "no repository selected (no workspace root reported by the MCP client and current working directory has no '.git' or project file such as 'Cargo.toml'); pass the 'repo' argument with an absolute path to your project"
                         ),
                     }
                 };
@@ -561,16 +582,34 @@ fn validate_existing_dir(raw: &str) -> Result<PathBuf> {
     })
 }
 
-fn first_live_valid_root(roots: &[PathBuf]) -> Option<PathBuf> {
-    for r in roots {
-        if r.is_dir()
-            && let Ok(canon) = r.canonicalize()
-            && !is_refused_repo_root(&canon)
-        {
-            return Some(canon);
-        }
-    }
-    None
+/// Checks again, at call time, a root that was valid when the client reported it.
+fn live_root(root: &Path) -> Option<PathBuf> {
+    root.canonicalize()
+        .ok()
+        .filter(|canon| canon.is_dir() && !is_refused_repo_root(canon))
+}
+
+/// Tells whether a directory looks like the root of a project. Asked only of the working
+/// directory, which nobody chose: it may be any folder the MCP client was started from.
+fn has_project_marker(dir: &Path) -> bool {
+    const MARKERS: &[&str] = &[
+        ".git",
+        ".hg",
+        ".jj",
+        "Cargo.toml",
+        "package.json",
+        "tsconfig.json",
+        "jsconfig.json",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "requirements.txt",
+        "build.zig",
+        "CMakeLists.txt",
+        "meson.build",
+        "Makefile",
+    ];
+    MARKERS.iter().any(|name| dir.join(name).exists())
 }
 
 fn validate_root_uris(uris: &[&str]) -> Vec<PathBuf> {
@@ -702,7 +741,7 @@ fn is_refused_repo_root(canonical_path: &Path) -> bool {
     #[cfg(unix)]
     {
         // Broad top-level containers: refuse the directory itself, but allow project
-        // subdirectories beneath them (e.g. `/home/user/proj`, `/tmp/test-repo`, `/var/home/...`).
+        // subdirectories beneath them (e.g. `/home/user/proj`, `/root/proj`, `/tmp/test-repo`).
         const EXACT_REFUSED: &[&str] = &[
             "/usr",
             "/var",
@@ -712,6 +751,7 @@ fn is_refused_repo_root(canonical_path: &Path) -> bool {
             "/lib64",
             "/opt",
             "/run",
+            "/root",
             "/home",
             "/Users",
             "/Volumes",
@@ -738,7 +778,7 @@ fn is_refused_repo_root(canonical_path: &Path) -> bool {
         }
 
         // Virtual/system configuration trees: never valid code repositories even in subdirs.
-        const SUBTREE_REFUSED: &[&str] = &["/etc", "/proc", "/sys", "/dev", "/boot", "/root"];
+        const SUBTREE_REFUSED: &[&str] = &["/etc", "/proc", "/sys", "/dev", "/boot"];
         for raw in SUBTREE_REFUSED {
             let p = Path::new(raw);
             if canonical_path == p || canonical_path.starts_with(p) {
@@ -1849,5 +1889,140 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn announce_roots(srv: &mut McpServer<'_>, method: &str, uris: &[String]) {
+        let asked = srv.handle_line(&json!({ "jsonrpc": "2.0", "method": method }).to_string());
+        let id = serde_json::from_str::<Value>(&asked[0]).unwrap()["id"].clone();
+        let roots: Vec<Value> = uris.iter().map(|uri| json!({ "uri": uri })).collect();
+        let answer = json!({ "jsonrpc": "2.0", "id": id, "result": { "roots": roots } });
+        assert!(srv.handle_line(&answer.to_string()).is_empty());
+    }
+
+    /// Calls `cairn_map` and returns (is an error, text).
+    fn call_map(srv: &mut McpServer<'_>, args: Value) -> (bool, String) {
+        let resp = srv.handle_line(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "cairn_map", "arguments": args }
+        }).to_string());
+        let val: Value = serde_json::from_str(&resp[0]).unwrap();
+        (
+            val["result"]["isError"] == true,
+            val["result"]["content"][0]["text"].as_str().unwrap().to_string(),
+        )
+    }
+
+    const INIT_WITH_ROOTS: &str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{"roots":{}}}}"#;
+
+    #[test]
+    fn multi_repo_never_answers_about_another_project() {
+        let base = temp_test_dir("wrong-repo");
+        let cache = base.join("cache");
+        let [cwd, repo_a, repo_b] = ["cwd_project", "repo_a", "repo_b"].map(|name| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::write(dir.join("lib.rs"), "pub fn f() {}\n").unwrap();
+            dir
+        });
+        let uri_a = path_to_file_uri(&repo_a);
+        let uri_b = path_to_file_uri(&repo_b);
+
+        // 1. A call that comes before the answer to `roots/list` is refused, not guessed.
+        let mut srv = multi_repo_server_for_test(&cache, Some(cwd.clone()));
+        srv.handle_line(INIT_WITH_ROOTS);
+        let (err, text) = call_map(&mut srv, json!({}));
+        assert!(err && text.contains("not reported its workspace folder yet"), "{text}");
+        let asked = srv.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        let (err, text) = call_map(&mut srv, json!({}));
+        assert!(err && text.contains("not reported its workspace folder yet"), "{text}");
+        // An explicit `repo` does not depend on the answer.
+        let (err, text) = call_map(&mut srv, json!({ "repo": repo_b.to_string_lossy() }));
+        assert!(!err && text.contains("repo_b"), "{text}");
+        // A client that cannot list its roots gets the working directory.
+        let id = serde_json::from_str::<Value>(&asked[0]).unwrap()["id"].clone();
+        srv.handle_line(
+            &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "no" } })
+                .to_string(),
+        );
+        let (err, text) = call_map(&mut srv, json!({}));
+        assert!(!err && text.contains("cwd_project"), "{text}");
+
+        // 2. While a new list is awaited, the old root is no longer trusted.
+        announce_roots(&mut srv, "notifications/roots/list_changed", std::slice::from_ref(&uri_a));
+        assert!(call_map(&mut srv, json!({})).1.contains("repo_a"));
+        srv.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#);
+        assert!(call_map(&mut srv, json!({})).0);
+
+        // 3. A root deleted during the session gives neither the next root nor the cwd.
+        announce_roots(&mut srv, "notifications/roots/list_changed", &[uri_a, uri_b.clone()]);
+        assert!(call_map(&mut srv, json!({})).1.contains("repo_a"));
+        std::fs::remove_dir_all(&repo_a).unwrap();
+        let (err, text) = call_map(&mut srv, json!({}));
+        assert!(err && text.contains("repo_a' reported by the MCP client is no longer"), "{text}");
+        announce_roots(&mut srv, "notifications/roots/list_changed", std::slice::from_ref(&uri_b));
+        assert!(call_map(&mut srv, json!({})).1.contains("repo_b"));
+
+        // 4. An invalid folder given by `initialize` is refused too; an empty one counts for none.
+        let missing = format!("{uri_b}-missing");
+        for (params, expected) in [
+            (json!({ "rootUri": missing }), None),
+            (json!({ "workspaceFolders": [{ "uri": missing }] }), None),
+            (json!({ "rootUri": uri_b }), Some("repo_b")),
+            (json!({ "rootUri": "" }), Some("cwd_project")),
+            (json!({ "rootUri": null }), Some("cwd_project")),
+        ] {
+            let mut srv = multi_repo_server_for_test(&cache, Some(cwd.clone()));
+            let init = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": params });
+            srv.handle_line(&init.to_string());
+            let (err, text) = call_map(&mut srv, json!({}));
+            match expected {
+                Some(name) => assert!(!err && text.contains(name), "{params}: {text}"),
+                None => assert!(err && text.contains("not valid project"), "{params}: {text}"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_repo_uses_the_working_directory_only_when_it_is_a_project() {
+        let base = temp_test_dir("cwd");
+        let cache = base.join("cache");
+        let dir = base.join("somewhere");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("script.py"), "def f():\n    pass\n").unwrap();
+
+        let mut srv = multi_repo_server_for_test(&cache, Some(dir.clone()));
+        let (err, text) = call_map(&mut srv, json!({}));
+        assert!(err && text.contains("no repository selected"), "{text}");
+        // The same folder is accepted when it is asked for.
+        assert!(!call_map(&mut srv, json!({ "repo": dir.to_string_lossy() })).0);
+
+        // `.git` is a file in a git worktree.
+        for marker in [".git", "Cargo.toml", "pyproject.toml", "build.zig"] {
+            std::fs::write(dir.join(marker), "").unwrap();
+            let (err, text) = call_map(&mut srv, json!({}));
+            assert!(!err && text.contains("somewhere"), "{marker}: {text}");
+            std::fs::remove_file(dir.join(marker)).unwrap();
+        }
+        assert!(call_map(&mut srv, json!({})).0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_roots_keep_projects_of_the_root_user() {
+        for (path, refused) in [
+            ("/root", true),
+            ("/root/proj", false),
+            ("/home", true),
+            ("/etc/nixos", true),
+            ("/proc/1", true),
+        ] {
+            assert_eq!(is_refused_repo_root(Path::new(path)), refused, "{path}");
+        }
     }
 }
